@@ -16,7 +16,7 @@ use xet_runtime::core::XetContext;
 use crate::cached_xet_client::CachedXetClient;
 use crate::file_cache::FileCache;
 use crate::hub_api::{HubApiClient, HubTokenRefresher, SourceKind, parse_repo_id, split_path_prefix};
-use crate::metrics::{self, CacheStats, CountingChunkCache};
+use crate::metrics::{self, CacheStats, CountingChunkCache, MetricsRegistration};
 use crate::overlay::OverlayBacking;
 use crate::quota::QuotaCache;
 use crate::virtual_fs::{VfsConfig, VirtualFs};
@@ -359,6 +359,9 @@ pub struct MountSetup {
     pub source: SourceKind,
     /// Subfolder within the source that is mounted ("" for the whole source).
     pub path_prefix: String,
+    /// Keeps this mount's cache counters on the metrics endpoint; dropping
+    /// the setup removes them, so torn-down mounts leave no frozen series.
+    _metrics_registrations: Vec<MetricsRegistration>,
 }
 
 /// Kernel interface serving a mount. Selects the few backend-specific
@@ -749,6 +752,7 @@ pub fn try_build_with_runtime(
         None
     };
 
+    let mut metrics_registrations = Vec::new();
     let (xorb_cache, chunk_stats) = if options.no_disk_cache || file_cache.is_some() {
         (None, None)
     } else {
@@ -762,14 +766,22 @@ pub fn try_build_with_runtime(
         let cache = get_cache(&xet_ctx.config, &config)
             .map_err(|e| SetupError::new(LocalIo, format!("Failed to create chunk cache: {e:?}")))?;
         let stats = Arc::new(CacheStats::default());
-        metrics::register(hub_client.source().to_string(), "chunk", stats.clone());
+        metrics_registrations.push(metrics::register(
+            hub_client.source().to_string(),
+            "chunk",
+            stats.clone(),
+        ));
         (
             Some(CountingChunkCache::new(cache, stats.clone()) as Arc<dyn ChunkCache>),
             Some(stats),
         )
     };
     if let Some(fc) = &file_cache {
-        metrics::register(hub_client.source().to_string(), "file", fc.stats.clone());
+        metrics_registrations.push(metrics::register(
+            hub_client.source().to_string(),
+            "file",
+            fc.stats.clone(),
+        ));
     }
     let miss_stats = chunk_stats.or_else(|| file_cache.as_ref().map(|fc| fc.stats.clone()));
 
@@ -984,6 +996,7 @@ pub fn try_build_with_runtime(
         fuse_owner_only: options.fuse_owner_only,
         source: resolved_source,
         path_prefix: resolved_prefix,
+        _metrics_registrations: metrics_registrations,
     })
 }
 

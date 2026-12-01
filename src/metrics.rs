@@ -84,6 +84,7 @@ const FAMILIES: [(&str, &str); 4] = [
 ];
 
 struct Registered {
+    id: u64,
     source: String,
     /// `chunk` (xet-core's xorb-range cache) or `file` (whole-file cache).
     layer: &'static str,
@@ -91,13 +92,35 @@ struct Registered {
 }
 
 static REGISTRY: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Expose `stats` on the endpoint under the `source` and `cache` labels.
-pub fn register(source: String, layer: &'static str, stats: Arc<CacheStats>) {
-    REGISTRY
-        .lock()
-        .expect("metrics registry poisoned")
-        .push(Registered { source, layer, stats });
+/// Keeps a registration in the endpoint while it is alive; dropping it
+/// removes the series. A mount that is torn down or fails to build must not
+/// leave frozen counters behind, and remounting must not accumulate them.
+pub struct MetricsRegistration {
+    id: u64,
+}
+
+impl Drop for MetricsRegistration {
+    fn drop(&mut self) {
+        REGISTRY
+            .lock()
+            .expect("metrics registry poisoned")
+            .retain(|entry| entry.id != self.id);
+    }
+}
+
+/// Expose `stats` on the endpoint under the `source` and `cache` labels until
+/// the returned guard is dropped.
+pub fn register(source: String, layer: &'static str, stats: Arc<CacheStats>) -> MetricsRegistration {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    REGISTRY.lock().expect("metrics registry poisoned").push(Registered {
+        id,
+        source,
+        layer,
+        stats,
+    });
+    MetricsRegistration { id }
 }
 
 /// All registered counters in the Prometheus text format. Mounts of the same
@@ -118,7 +141,7 @@ pub fn render() -> String {
     for (i, (name, help)) in FAMILIES.iter().enumerate() {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
         for (source, layer, values) in &series {
-            let source = source.replace('\\', "\\\\").replace('"', "\\\"");
+            let source = source.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
             out.push_str(&format!(
                 "{name}{{source=\"{source}\",cache=\"{layer}\"}} {}\n",
                 values[i]
@@ -264,9 +287,9 @@ mod tests {
         let first = Arc::new(CacheStats::default());
         let second = Arc::new(CacheStats::default());
         let other = Arc::new(CacheStats::default());
-        register("model/render-test/a/main".into(), "chunk", first.clone());
-        register("model/render-test/a/main".into(), "chunk", second.clone());
-        register("bucket/render-test/b".into(), "file", other.clone());
+        let _first = register("model/render-test/a/main".into(), "chunk", first.clone());
+        let _second = register("model/render-test/a/main".into(), "chunk", second.clone());
+        let _other = register("bucket/render-test/b".into(), "file", other.clone());
         first.hit();
         first.served(100);
         second.hit();
@@ -287,6 +310,31 @@ mod tests {
         let b = "bucket/render-test/b";
         assert_eq!(line(&text, "hf_mount_cache_misses_total", b, "file"), Some(1));
         assert_eq!(line(&text, "hf_mount_cache_miss_bytes_total", b, "file"), Some(7));
+    }
+
+    #[test]
+    fn dropping_a_registration_removes_its_series() {
+        let stats = Arc::new(CacheStats::default());
+        stats.hit();
+        let registration = register("model/drop-test/d/main".into(), "chunk", stats);
+        assert!(render().contains("hf_mount_cache_hits_total{source=\"model/drop-test/d/main\""));
+
+        drop(registration);
+        assert!(!render().contains("source=\"model/drop-test/d/main\""));
+    }
+
+    #[test]
+    fn label_values_escape_backslashes_quotes_and_newlines() {
+        let _registration = register(
+            "model/escape-test/we\"ird\\name\nnext".into(),
+            "chunk",
+            Arc::new(CacheStats::default()),
+        );
+        let text = render();
+        assert!(
+            text.contains("source=\"model/escape-test/we\\\"ird\\\\name\\nnext\""),
+            "{text}"
+        );
     }
 
     async fn server() -> SocketAddr {
@@ -310,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn serves_metrics_and_404s_other_paths() {
-        register(
+        let _registration = register(
             "model/serve-test/c/main".into(),
             "chunk",
             Arc::new(CacheStats::default()),
