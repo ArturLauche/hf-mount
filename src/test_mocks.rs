@@ -1104,6 +1104,7 @@ pub fn make_overlay_test_vfs_with_root(
 
 /// Same as [`make_overlay_test_vfs_with_root`], with a whole-file cache
 /// attached so clean remote files can be served from `FileCacheRead` handles.
+#[cfg(unix)]
 pub fn make_overlay_test_vfs_with_root_and_file_cache(
     hub: Arc<MockHub>,
     xet: Arc<MockXet>,

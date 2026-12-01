@@ -4,10 +4,10 @@ use super::inode::ROOT_INODE;
 use super::*;
 use crate::follow::{FollowChange, FollowEvent, FollowOp};
 use crate::hub_api::HeadFileInfo;
-use crate::test_mocks::{
-    MockHub, MockXet, TestOpts, make_overlay_test_vfs_with_root, make_overlay_test_vfs_with_root_and_file_cache,
-    make_test_vfs,
-};
+use crate::test_mocks::{MockHub, MockXet, TestOpts, make_overlay_test_vfs_with_root, make_test_vfs};
+
+#[cfg(unix)]
+use crate::test_mocks::make_overlay_test_vfs_with_root_and_file_cache;
 
 /// Create a fresh overlay temp dir, removing any stale contents from previous runs.
 fn fresh_overlay_dir(name: &str) -> std::path::PathBuf {
