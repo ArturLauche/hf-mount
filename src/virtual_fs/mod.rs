@@ -1682,7 +1682,10 @@ impl VirtualFs {
             match files.get(&file_handle) {
                 Some(OpenFile::Streaming { .. }) => return Ok(()),
                 // Overlay: sync local fd for durability, skip remote upload.
-                Some(OpenFile::Local { file, kind, .. }) if self.overlay() && *kind != LocalHandleKind::CachedRead => {
+                Some(OpenFile::Local { file, kind, .. })
+                    if self.overlay()
+                        && !matches!(kind, LocalHandleKind::CachedRead | LocalHandleKind::FileCacheRead) =>
+                {
                     Some(Arc::clone(file))
                 }
                 _ => None,
@@ -2107,7 +2110,7 @@ impl VirtualFs {
             _ if !fe.xet_hash.is_empty() => {
                 if let Some(fc) = &self.file_cache {
                     if let Some(file) = fc.try_open(&fe.xet_hash).await {
-                        return self.install_local_handle(ino, file, LocalHandleKind::CachedRead);
+                        return self.install_local_handle(ino, file, LocalHandleKind::FileCacheRead);
                     }
                     self.spawn_populate_file_cache(fe.xet_hash.clone(), fe.size);
                 }
@@ -2184,7 +2187,9 @@ impl VirtualFs {
         let read_target = {
             let files = self.open_files.read().expect("open_files poisoned");
             match files.get(&file_handle) {
-                Some(OpenFile::Local { file, .. }) => ReadTarget::LocalFd(file.clone()),
+                Some(OpenFile::Local { file, kind, .. }) => {
+                    ReadTarget::LocalFd(file.clone(), *kind == LocalHandleKind::FileCacheRead)
+                }
                 Some(OpenFile::Lazy { reader, .. }) => ReadTarget::Remote(reader.clone()),
                 // write-only, not readable
                 Some(OpenFile::Streaming { .. }) => return Err(libc::EBADF), // write-only, not readable
@@ -2193,13 +2198,16 @@ impl VirtualFs {
         };
 
         match read_target {
-            ReadTarget::LocalFd(file) => {
+            ReadTarget::LocalFd(file, from_file_cache) => {
                 let mut buf = BytesMut::zeroed(size as usize);
                 // Positional read (pread on Unix): thread-safe, no shared seek
                 // cursor. Arc<File> keeps the handle alive.
                 match read_at(&file, &mut buf, offset) {
                     Err(e) => Err(crate::error::io_errno(&e)),
                     Ok(n) => {
+                        if from_file_cache && let Some(fc) = &self.file_cache {
+                            fc.stats.served(n as u64);
+                        }
                         buf.truncate(n);
                         let eof = (n as u32) < size;
                         Ok((buf.freeze(), eof))
@@ -4273,6 +4281,8 @@ enum LocalHandleKind {
     BackingWrite,
     /// A downloaded remote file may be shared by other inodes or mounts.
     CachedRead,
+    /// Opened from the whole-file cache: reads count as cache hit bytes.
+    FileCacheRead,
 }
 
 /// An open file handle — either a local fd, lazy remote reference, or streaming writer.
@@ -4364,7 +4374,8 @@ async fn streaming_worker(
 /// What to do in read() after releasing the open_files lock.
 enum ReadTarget {
     /// Hold an Arc<File> so the FD stays alive even if release() runs concurrently.
-    LocalFd(Arc<File>),
+    /// The flag is set for handles opened from the whole-file cache.
+    LocalFd(Arc<File>, bool),
     Remote(Arc<RemoteReader>),
 }
 

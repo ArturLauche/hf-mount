@@ -960,6 +960,7 @@ pub struct TestOpts {
     pub read_fetch_timeout: Duration,
     pub dir_mode: u16,
     pub file_mode: u16,
+    pub file_cache: Option<Arc<crate::file_cache::FileCache>>,
 }
 
 impl Default for TestOpts {
@@ -976,6 +977,7 @@ impl Default for TestOpts {
             read_fetch_timeout: Duration::from_secs(30),
             dir_mode: 0o755,
             file_mode: 0o644,
+            file_cache: None,
         }
     }
 }
@@ -1060,7 +1062,7 @@ pub fn make_test_vfs(
         hub,
         xet,
         staging_dir,
-        None,
+        opts.file_cache,
         overlay_backing,
         crate::virtual_fs::VfsConfig {
             read_only: opts.read_only,

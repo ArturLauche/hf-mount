@@ -20,6 +20,7 @@ pub mod follow;
 pub mod fuse;
 pub mod hub_api;
 pub mod manager;
+pub mod metrics;
 #[cfg(feature = "nfs")]
 pub mod nfs;
 pub mod overlay;
