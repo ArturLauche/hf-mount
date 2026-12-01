@@ -4,7 +4,10 @@ use super::inode::ROOT_INODE;
 use super::*;
 use crate::follow::{FollowChange, FollowEvent, FollowOp};
 use crate::hub_api::HeadFileInfo;
-use crate::test_mocks::{MockHub, MockXet, TestOpts, make_overlay_test_vfs_with_root, make_test_vfs};
+use crate::test_mocks::{
+    MockHub, MockXet, TestOpts, make_overlay_test_vfs_with_root, make_overlay_test_vfs_with_root_and_file_cache,
+    make_test_vfs,
+};
 
 /// Create a fresh overlay temp dir, removing any stale contents from previous runs.
 fn fresh_overlay_dir(name: &str) -> std::path::PathBuf {
@@ -6873,6 +6876,75 @@ fn overlay_chmod_on_an_orphan_cannot_modify_a_cached_remote_file() {
             .await
             .unwrap();
         assert_eq!(mode(), original_mode);
+        t.vfs.release(local).await.unwrap();
+        let result = t
+            .vfs
+            .setattr(ino, None, Some(changed_mode), None, None, None, None)
+            .await;
+        assert_eq!(result.unwrap_err(), libc::EBADF);
+        assert_eq!(mode(), original_mode);
+        t.vfs.release(cached_handle).await.unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn overlay_chmod_on_an_orphan_cannot_modify_a_whole_file_cache_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let hub = MockHub::new();
+    hub.add_file("shadow", 4, Some("hash1"), None);
+    let xet = MockXet::new();
+    xet.add_file("hash1", b"data");
+    let cache_dir = tempfile::tempdir().unwrap();
+    let file_cache = crate::file_cache::FileCache::new(cache_dir.path(), 1 << 30).unwrap();
+    let t = make_overlay_test_vfs_with_root_and_file_cache(hub, xet, root.path().into(), file_cache.clone());
+    t.runtime.block_on(async {
+        let entries = t.vfs.readdir(ROOT_INODE).await.unwrap();
+        let ino = entries.iter().find(|e| e.name == "shadow").unwrap().ino;
+
+        // First open misses and starts the background populate; the second
+        // open is served from the whole-file cache.
+        let first = t.vfs.open(ino, false, false, None).await.unwrap();
+        t.vfs.release(first).await.unwrap();
+        for _ in 0..100 {
+            if file_cache.contains("hash1").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(file_cache.contains("hash1").await, "the background populate finished");
+
+        let cached_handle = t.vfs.open(ino, false, false, None).await.unwrap();
+        let cached_file = {
+            let handles = t.vfs.open_files.read().unwrap();
+            let Some(OpenFile::Local { file, kind, .. }) = handles.get(&cached_handle) else {
+                panic!("expected a whole-file-cache handle");
+            };
+            assert!(matches!(*kind, LocalHandleKind::FileCacheRead));
+            file.clone()
+        };
+        let mode = || cached_file.metadata().unwrap().permissions().mode() & 0o777;
+        let original_mode = mode();
+        let changed_mode = (original_mode ^ 0o040) as u16;
+
+        // The same inode now shadows the remote file. Its cache descriptor and
+        // its new overlay descriptor refer to different files.
+        std::fs::write(root.path().join("shadow"), b"local").unwrap();
+        t.vfs.inode_table.write().unwrap().invalidate_children(ROOT_INODE);
+        t.vfs.readdir(ROOT_INODE).await.unwrap();
+        let local = t.vfs.open(ino, false, false, None).await.unwrap();
+        t.vfs.unlink(ROOT_INODE, "shadow").await.unwrap();
+        t.vfs
+            .setattr(ino, None, Some(changed_mode), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(mode(), original_mode);
+
+        // With only the cache descriptor left, a mode-only setattr has no
+        // overlay file to touch: EBADF, and the shared cache copy keeps its
+        // mode. Without the FileCacheRead exclusion this chmods the cache file.
         t.vfs.release(local).await.unwrap();
         let result = t
             .vfs

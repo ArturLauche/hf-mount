@@ -97,6 +97,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Keeps a registration in the endpoint while it is alive; dropping it
 /// removes the series. A mount that is torn down or fails to build must not
 /// leave frozen counters behind, and remounting must not accumulate them.
+#[must_use = "dropping the guard removes the series from the metrics endpoint"]
 pub struct MetricsRegistration {
     id: u64,
 }

@@ -1099,6 +1099,26 @@ pub fn make_overlay_test_vfs_with_root(
     xet: Arc<MockXet>,
     overlay_root: std::path::PathBuf,
 ) -> OverlayTestVfs {
+    build_overlay_test_vfs(hub, xet, overlay_root, None)
+}
+
+/// Same as [`make_overlay_test_vfs_with_root`], with a whole-file cache
+/// attached so clean remote files can be served from `FileCacheRead` handles.
+pub fn make_overlay_test_vfs_with_root_and_file_cache(
+    hub: Arc<MockHub>,
+    xet: Arc<MockXet>,
+    overlay_root: std::path::PathBuf,
+    file_cache: Arc<crate::file_cache::FileCache>,
+) -> OverlayTestVfs {
+    build_overlay_test_vfs(hub, xet, overlay_root, Some(file_cache))
+}
+
+fn build_overlay_test_vfs(
+    hub: Arc<MockHub>,
+    xet: Arc<MockXet>,
+    overlay_root: std::path::PathBuf,
+    file_cache: Option<Arc<crate::file_cache::FileCache>>,
+) -> OverlayTestVfs {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1113,7 +1133,7 @@ pub fn make_overlay_test_vfs_with_root(
         hub,
         xet,
         staging_dir,
-        None,
+        file_cache,
         overlay_backing,
         crate::virtual_fs::VfsConfig {
             read_only: false,
