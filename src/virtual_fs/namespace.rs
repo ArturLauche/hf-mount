@@ -143,7 +143,7 @@ impl VirtualFs {
             .find_map(|open| match open {
                 OpenFile::Local { ino: owner, file, kind }
                     if *owner == ino
-                        && *kind != LocalHandleKind::CachedRead
+                        && !matches!(kind, LocalHandleKind::CachedRead | LocalHandleKind::FileCacheRead)
                         && (!needs_write || *kind == LocalHandleKind::BackingWrite) =>
                 {
                     Some(file.clone())

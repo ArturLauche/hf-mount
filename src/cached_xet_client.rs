@@ -14,6 +14,7 @@ use xet_core_structures::merklehash::MerkleHash;
 use xet_core_structures::metadata_shard::file_structs::MDBFileInfo;
 use xet_core_structures::xorb_object::SerializedXorbObject;
 
+use crate::metrics::CacheStats;
 use crate::window_plans::{WindowPlans, WindowPlansMode};
 
 type Result<T> = std::result::Result<T, ClientError>;
@@ -61,6 +62,9 @@ pub struct CachedXetClient {
     ttl: Duration,
     /// Range plans derived from window plans and chunk layouts.
     windows: Option<Arc<WindowPlans>>,
+    /// Counters of the disk cache: every term fetched from remote adds its
+    /// bytes as miss bytes.
+    miss_stats: Option<Arc<CacheStats>>,
 }
 
 #[derive(Default)]
@@ -98,15 +102,21 @@ impl CachedXetClient {
             cache: Mutex::new(CacheState::default()),
             ttl,
             windows: None,
+            miss_stats: None,
         })
     }
 
-    pub fn with_window_plans(inner: Arc<dyn Client>, windows: Option<Arc<WindowPlans>>) -> Arc<Self> {
+    pub fn with_window_plans(
+        inner: Arc<dyn Client>,
+        windows: Option<Arc<WindowPlans>>,
+        miss_stats: Option<Arc<CacheStats>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             cache: Mutex::new(CacheState::default()),
             ttl: CACHE_TTL,
             windows,
+            miss_stats,
         })
     }
 }
@@ -349,9 +359,14 @@ impl Client for CachedXetClient {
         progress_callback: Option<ProgressCallback>,
         uncompressed_size_if_known: Option<usize>,
     ) -> Result<(Bytes, Vec<u32>)> {
-        self.inner
+        let result = self
+            .inner
             .get_file_term_data(url_info, download_permit, progress_callback, uncompressed_size_if_known)
-            .await
+            .await;
+        if let (Some(stats), Ok((data, _))) = (&self.miss_stats, &result) {
+            stats.fetched(data.len() as u64);
+        }
+        result
     }
 
     async fn query_for_global_dedup_shard(&self, prefix: &str, chunk_hash: &MerkleHash) -> Result<Option<Bytes>> {
