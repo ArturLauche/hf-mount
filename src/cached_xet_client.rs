@@ -29,6 +29,10 @@ const CACHE_TTL: Duration = Duration::from_secs(59 * 60);
 
 struct CacheEntry {
     response: Arc<QueryReconstructionResponseV2>,
+    /// Cumulative end offset of every term of a full-file plan. Range plans
+    /// are found with a binary search over this instead of walking the terms
+    /// from the start of the file on every request.
+    term_ends: Option<Arc<[u64]>>,
     /// When the CAS response was received. Used for TTL (presigned URLs in
     /// `terms` expire ~1h after the server issued them). Not updated on hit.
     inserted_at: Instant,
@@ -38,10 +42,11 @@ struct CacheEntry {
 }
 
 impl CacheEntry {
-    fn new(response: Arc<QueryReconstructionResponseV2>) -> Self {
+    fn new(response: Arc<QueryReconstructionResponseV2>, term_ends: Option<Arc<[u64]>>) -> Self {
         let now = Instant::now();
         Self {
             response,
+            term_ends,
             inserted_at: now,
             last_accessed: now,
         }
@@ -183,6 +188,61 @@ fn derive_range_response(full: &QueryReconstructionResponseV2, range: FileRange)
     }
 }
 
+/// Cumulative end offset of each term, built once when a full-file plan is
+/// cached.
+fn plan_term_ends(full: &QueryReconstructionResponseV2) -> Arc<[u64]> {
+    let mut ends = Vec::with_capacity(full.terms.len());
+    let mut offset = 0u64;
+    for term in &full.terms {
+        offset = offset.saturating_add(u64::from(term.unpacked_length));
+        ends.push(offset);
+    }
+    ends.into()
+}
+
+/// Same result as [`derive_range_response`], starting at the first term that
+/// overlaps `range` via binary search over `term_ends` instead of scanning
+/// every preceding term.
+fn derive_range_response_indexed(
+    full: &QueryReconstructionResponseV2,
+    term_ends: &[u64],
+    range: FileRange,
+) -> QueryReconstructionResponseV2 {
+    let first = term_ends.partition_point(|&end| end <= range.start);
+    let mut cur_offset = if first == 0 { 0 } else { term_ends[first - 1] };
+    let mut result_terms: Vec<XorbReconstructionTerm> = Vec::new();
+    let mut offset_into_first: u64 = 0;
+    let mut xorbs = HashMap::new();
+
+    for (index, term) in full.terms.iter().enumerate().skip(first) {
+        let term_start = cur_offset;
+        let term_end = term_ends[index];
+        if term_start >= range.end {
+            break;
+        }
+        if term_end <= range.start {
+            cur_offset = term_end;
+            continue;
+        }
+        if result_terms.is_empty() {
+            offset_into_first = range.start.saturating_sub(term_start);
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = xorbs.entry(term.hash)
+            && let Some(fetches) = full.xorbs.get(&term.hash)
+        {
+            slot.insert(fetches.clone());
+        }
+        result_terms.push(term.clone());
+        cur_offset = term_end;
+    }
+
+    QueryReconstructionResponseV2 {
+        offset_into_first_range: offset_into_first,
+        terms: result_terms,
+        xorbs,
+    }
+}
+
 impl CachedXetClient {
     /// The plan CAS returns, from the cache when it holds it.
     async fn exact_reconstruction(
@@ -194,7 +254,7 @@ impl CachedXetClient {
 
         enum Lookup {
             ExactHit(Arc<QueryReconstructionResponseV2>),
-            FullPlan(Arc<QueryReconstructionResponseV2>, FileRange),
+            FullPlan(Arc<QueryReconstructionResponseV2>, Option<Arc<[u64]>>, FileRange),
             Wait(tokio::sync::broadcast::Receiver<()>),
             Fetch,
         }
@@ -207,11 +267,11 @@ impl CachedXetClient {
                 let cache = &mut state.entries;
                 let try_get = |cache: &mut HashMap<ReconCacheKey, CacheEntry>,
                                key: ReconCacheKey|
-                 -> Option<Arc<QueryReconstructionResponseV2>> {
+                 -> Option<(Arc<QueryReconstructionResponseV2>, Option<Arc<[u64]>>)> {
                     match cache.get_mut(&key) {
                         Some(entry) if entry.is_valid(self.ttl) => {
                             entry.last_accessed = Instant::now();
-                            Some(entry.response.clone())
+                            Some((entry.response.clone(), entry.term_ends.clone()))
                         }
                         Some(_) => {
                             cache.remove(&key);
@@ -221,12 +281,12 @@ impl CachedXetClient {
                     }
                 };
 
-                if let Some(resp) = try_get(cache, key) {
+                if let Some((resp, _)) = try_get(cache, key) {
                     Lookup::ExactHit(resp)
                 } else if let Some(range) = bytes_range
-                    && let Some(full) = try_get(cache, (*file_id, None))
+                    && let Some((full, term_ends)) = try_get(cache, (*file_id, None))
                 {
-                    Lookup::FullPlan(full, range)
+                    Lookup::FullPlan(full, term_ends, range)
                 } else if let Some(tx) = state.inflight.get(&key) {
                     Lookup::Wait(tx.subscribe())
                 } else {
@@ -246,8 +306,11 @@ impl CachedXetClient {
                     );
                     return Ok(Some((*resp).clone()));
                 }
-                Lookup::FullPlan(full, range) => {
-                    let resp = derive_range_response(&full, range);
+                Lookup::FullPlan(full, term_ends, range) => {
+                    let resp = match term_ends {
+                        Some(term_ends) => derive_range_response_indexed(&full, &term_ends, range),
+                        None => derive_range_response(&full, range),
+                    };
                     // Mirror the CAS server's EOF contract:
                     // - Non-empty file, range past EOF → None
                     // - Empty file, range.start == 0 → Some(empty_terms)  (only valid range)
@@ -272,7 +335,8 @@ impl CachedXetClient {
                     let result = self.inner.get_reconstruction(file_id, bytes_range).await;
 
                     if let Ok(Some(response)) = &result {
-                        let entry = CacheEntry::new(Arc::new(response.clone()));
+                        let term_ends = bytes_range.is_none().then(|| plan_term_ends(response));
+                        let entry = CacheEntry::new(Arc::new(response.clone()), term_ends);
                         let mut state = self.cache.lock().expect("cache poisoned");
                         let cache = &mut state.entries;
 
@@ -626,9 +690,39 @@ mod tests {
     }
 
     #[test]
+    fn indexed_derivation_matches_linear_at_boundaries() {
+        let full = fragmented_plan();
+        let term_len = u64::from(full.terms[0].unpacked_length);
+        let ends = plan_term_ends(&full);
+        let total = u64::from(full.terms.len() as u32) * term_len;
+        let mut ranges = vec![
+            FileRange::new(0, 1),
+            FileRange::new(term_len - 1, term_len + 1),
+            FileRange::new(term_len, term_len + 1),
+            FileRange::new(total - 1, total + 10),
+            FileRange::new(total, total + 10),
+        ];
+        for i in (0..4096).step_by(37) {
+            let start = i as u64 * term_len;
+            ranges.push(FileRange::new(start + 8, start + term_len * 2 + 19));
+            ranges.push(FileRange::new(start, start + 4096));
+        }
+        for range in ranges {
+            let linear = derive_range_response(&full, range);
+            let indexed = derive_range_response_indexed(&full, &ends, range);
+            assert_eq!(
+                serde_json::to_value(&indexed).unwrap(),
+                serde_json::to_value(&linear).unwrap(),
+                "range {range:?}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "offline performance measurement"]
     fn fragmented_random_range_plans() {
         let full = fragmented_plan();
+        let ends = plan_term_ends(&full);
         for _ in 0..5 {
             let start = Instant::now();
             for i in 0..2000 {
@@ -639,7 +733,23 @@ mod tests {
                 assert_eq!(response.terms.len(), 1);
                 assert!(response.xorbs.contains_key(&response.terms[0].hash));
             }
-            eprintln!("2000 random 4 KiB range plans: {:?}", start.elapsed());
+            let linear = start.elapsed();
+            let start = Instant::now();
+            for i in 0..2000 {
+                let offset = (i * 991 % 4096) * 256 * 1024 + 8;
+                let response = derive_range_response_indexed(
+                    std::hint::black_box(&full),
+                    std::hint::black_box(&ends),
+                    FileRange::new(offset, offset + 4096),
+                );
+                assert_eq!(response.offset_into_first_range, 8);
+                assert_eq!(response.terms.len(), 1);
+                assert!(response.xorbs.contains_key(&response.terms[0].hash));
+            }
+            eprintln!(
+                "2000 random 4 KiB range plans: linear {linear:?}, indexed {:?}",
+                start.elapsed()
+            );
         }
     }
 

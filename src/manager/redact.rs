@@ -197,6 +197,25 @@ fn redact_query_params(input: &str) -> String {
 
 /// Remove secrets from `input`.
 pub fn redact(input: &str) -> String {
+    // Fast path for the overwhelmingly common secret-free line: every
+    // redaction pass below copies the whole string, so avoid them unless one
+    // of the markers they look for is present. The check is conservative
+    // (ASCII case-insensitive substring matches), so it never skips a match.
+    let bytes = input.as_bytes();
+    let has_auth_marker = ["authorization", "bearer", "basic"].iter().any(|needle| {
+        let needle = needle.as_bytes();
+        bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    });
+    if !has_auth_marker
+        && !input.contains("hf_")
+        && !input.contains("eyJ")
+        && !bytes.contains(&b'?')
+        && !bytes.contains(&b'&')
+    {
+        return input.to_owned();
+    }
     let s = redact_auth_values(input);
     let s = redact_hf_tokens(&s);
     let s = redact_jwts(&s);

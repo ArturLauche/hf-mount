@@ -154,6 +154,11 @@ pub struct InodeEntry {
     /// via the `add_child` / `remove_child_*` helpers so a directory with
     /// thousands of entries doesn't pay O(N) on every dentry probe.
     pub child_index: HashMap<Arc<str>, u64>,
+    /// Child ino → index in `children`, kept in sync with the same helpers.
+    /// Removal uses `swap_remove`, so unlinking or pruning thousands of
+    /// entries in one directory is O(1) per entry instead of shifting the
+    /// Vec (and scanning for the ino) on every removal.
+    child_positions: HashMap<u64, usize>,
     /// Old remote paths that should be deleted on next flush (set by rename of dirty files).
     pub pending_deletes: Vec<String>,
     /// When this inode's metadata was last validated against the remote (via HEAD).
@@ -172,32 +177,45 @@ impl InodeEntry {
     /// Append a child to this directory and register it in the lookup index.
     /// `name` is moved into both structures (shared `Arc`).
     pub fn add_child(&mut self, ino: u64, name: Arc<str>) {
+        self.child_positions.insert(ino, self.children.len());
         self.child_index.insert(name.clone(), ino);
         self.children.push(DirChild { ino, name });
     }
 
-    /// Remove a child by ino. Returns the removed name (for callers that
-    /// need to fix up external state).
+    /// Rebuild `child_positions` after a bulk `children` modification.
+    fn rebuild_child_positions(&mut self) {
+        self.child_positions.clear();
+        self.child_positions.reserve(self.children.len());
+        for (index, child) in self.children.iter().enumerate() {
+            self.child_positions.insert(child.ino, index);
+        }
+    }
+
+    /// Remove a child by ino in O(1) via `swap_remove`. Returns the removed
+    /// name (for callers that need to fix up external state).
     pub fn remove_child_by_ino(&mut self, ino: u64) -> Option<Arc<str>> {
-        let pos = self.children.iter().position(|c| c.ino == ino)?;
-        let removed = self.children.remove(pos);
+        let pos = self.child_positions.remove(&ino)?;
+        let removed = self.children.swap_remove(pos);
+        if pos < self.children.len() {
+            let moved_ino = self.children[pos].ino;
+            self.child_positions.insert(moved_ino, pos);
+        }
         self.child_index.remove(&removed.name);
         Some(removed.name)
     }
 
     /// Remove a child by name. Returns the removed ino.
     pub fn remove_child_by_name(&mut self, name: &str) -> Option<u64> {
-        let ino = self.child_index.remove(name)?;
-        if let Some(pos) = self.children.iter().position(|c| c.ino == ino) {
-            self.children.remove(pos);
-        }
+        let ino = *self.child_index.get(name)?;
+        self.remove_child_by_ino(ino)?;
         Some(ino)
     }
 
-    /// Drop excess capacity from both child stores after a bulk removal.
+    /// Drop excess capacity from all child stores after a bulk removal.
     pub fn shrink_children(&mut self) {
         self.children.shrink_to_fit();
         self.child_index.shrink_to_fit();
+        self.child_positions.shrink_to_fit();
     }
 
     /// True when a directory has a child that is not a directory. A directory's
@@ -360,6 +378,7 @@ impl InodeTable {
             recent_commits: None,
             children: Vec::new(),
             child_index: HashMap::new(),
+            child_positions: HashMap::new(),
             pending_deletes: Vec::new(),
             last_revalidated: None,
             eviction: EvictionState::default(),
@@ -609,6 +628,7 @@ impl InodeTable {
         for (parent_ino, evicted_set) in &by_parent {
             if let Some(parent) = self.inodes.get_mut(parent_ino) {
                 parent.children.retain(|c| !evicted_set.contains(&c.ino));
+                parent.rebuild_child_positions();
                 parent.shrink_children();
                 // Force readdir to re-fetch the listing so evicted inodes can
                 // be re-materialized on next access.
@@ -705,6 +725,7 @@ impl InodeTable {
             recent_commits: None,
             children: Vec::new(),
             child_index: HashMap::new(),
+            child_positions: HashMap::new(),
             pending_deletes: Vec::new(),
             last_revalidated: Some(Instant::now()),
             eviction: EvictionState {
@@ -1020,6 +1041,29 @@ impl InodeTable {
         }
     }
 
+    /// Detach a batch of children of `parent_ino` in one pass, preserving
+    /// the order of the surviving entries. Used when re-listing a directory
+    /// prunes many stale children at once (the subsequent `remove` calls see
+    /// the edge already gone).
+    pub(super) fn detach_children_for_removal(&mut self, parent_ino: u64, stale: &[u64]) {
+        if stale.is_empty() {
+            return;
+        }
+        let stale_set: HashSet<u64> = stale.iter().copied().collect();
+        let dirs = stale
+            .iter()
+            .filter(|&&ino| self.inodes.get(&ino).is_some_and(|e| e.kind == InodeKind::Directory))
+            .count() as u32;
+        if let Some(parent) = self.inodes.get_mut(&parent_ino) {
+            parent.children.retain(|child| !stale_set.contains(&child.ino));
+            parent.child_index.retain(|_, ino| !stale_set.contains(ino));
+            parent.rebuild_child_positions();
+            // POSIX: removing a subdirectory drops the parent's ".." nlink.
+            parent.nlink = parent.nlink.saturating_sub(dirs);
+            parent.children_loaded_at = None;
+        }
+    }
+
     /// Detach `child_ino` from its parent's `children` list and fix up
     /// POSIX bookkeeping. If `invalidate_children_loaded` is true, the
     /// parent will re-fetch on next readdir (the caller removed the child
@@ -1032,12 +1076,12 @@ impl InodeTable {
         invalidate_children_loaded: bool,
     ) {
         if let Some(parent) = self.inodes.get_mut(&parent_ino) {
-            parent.remove_child_by_ino(child_ino);
+            let removed = parent.remove_child_by_ino(child_ino).is_some();
             if invalidate_children_loaded {
                 parent.children_loaded_at = None;
             }
             // POSIX: removing a subdirectory drops the parent's ".." nlink.
-            if child_kind == InodeKind::Directory {
+            if removed && child_kind == InodeKind::Directory {
                 parent.nlink = parent.nlink.saturating_sub(1);
             }
         }
@@ -2755,6 +2799,39 @@ mod tests {
         assert!(!table.has_open_handles(busy));
     }
 
+    #[test]
+    #[ignore = "release-mode mass unlink benchmark"]
+    fn bench_mass_child_removal() {
+        const FILES: usize = 20_000;
+        for _ in 0..3 {
+            let mut table = InodeTable::new(false);
+            let mut names = Vec::with_capacity(FILES);
+            for i in 0..FILES {
+                let name = format!("file-{i:05}");
+                table.insert(
+                    ROOT_INODE,
+                    name.clone(),
+                    name.clone(),
+                    InodeKind::File,
+                    10,
+                    UNIX_EPOCH,
+                    None,
+                    0o644,
+                    1000,
+                    1000,
+                );
+                names.push(name);
+            }
+            let start = Instant::now();
+            for name in &names {
+                table.unlink_one(ROOT_INODE, name).unwrap();
+            }
+            let elapsed = start.elapsed();
+            assert!(table.get(ROOT_INODE).unwrap().children.is_empty());
+            eprintln!("{FILES} unlinks from one directory: {elapsed:?}");
+        }
+    }
+
     // ── child_index invariants ─────────────────────────────────────
 
     /// Assert that every parent's `child_index` exactly matches its
@@ -2769,12 +2846,23 @@ mod tests {
                 entry.child_index.len(),
                 "directory ino={ino} children/child_index length mismatch"
             );
-            for c in &entry.children {
+            assert_eq!(
+                entry.children.len(),
+                entry.child_positions.len(),
+                "directory ino={ino} children/child_positions length mismatch"
+            );
+            for (index, c) in entry.children.iter().enumerate() {
                 assert_eq!(
                     entry.child_index.get(&c.name).copied(),
                     Some(c.ino),
                     "directory ino={ino} child_index missing name={}",
                     c.name
+                );
+                assert_eq!(
+                    entry.child_positions.get(&c.ino).copied(),
+                    Some(index),
+                    "directory ino={ino} child_positions wrong for ino={}",
+                    c.ino
                 );
             }
         }

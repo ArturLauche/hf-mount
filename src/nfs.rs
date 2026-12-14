@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use nfsserve::nfs::{
@@ -16,11 +16,53 @@ use crate::daemon::DaemonGuard;
 use crate::virtual_fs::inode::InodeKind;
 use crate::virtual_fs::{VirtualFs, VirtualFsAttr};
 
+/// Number of directory enumerations whose snapshot is kept. NFSv3 has no
+/// opendir/close RPC, so a snapshot is dropped when its last page is served
+/// and abandoned enumerations fall out LRU-style past this cap.
+const DIR_LISTING_CACHE_CAPACITY: usize = 64;
+
+struct ListingEntry {
+    ino: u64,
+    name: Arc<str>,
+    attr: fattr3,
+}
+
+/// One directory enumeration: the immutable entries captured for its first
+/// READDIR page. Continuation cookies index this snapshot, so concurrent
+/// remote changes cannot shift or repeat entries mid-listing.
+struct CachedDirListing {
+    entries: Vec<ListingEntry>,
+}
+
+impl CachedDirListing {
+    /// Index to resume at after `start_after`, matching the previous
+    /// linear-scan behavior for missing cookies.
+    fn skip_after(&self, start_after: fileid3) -> usize {
+        if start_after == 0 {
+            0
+        } else {
+            self.entries
+                .iter()
+                .position(|entry| entry.ino == start_after)
+                .map_or(0, |index| index + 1)
+        }
+    }
+}
+
+struct CachedDirEntry {
+    listing: Arc<CachedDirListing>,
+    used_at: Instant,
+    /// Next index after the last cookie served. Sequential paging (the
+    /// common case) advances without searching the snapshot.
+    cursor: Option<(fileid3, usize)>,
+}
+
 // ── NFS Adapter ────────────────────────────────────────────────────────
 
 pub struct NFSAdapter {
     virtual_fs: Arc<VirtualFs>,
     handle_pool: Arc<Mutex<HandlePool>>,
+    directory_listings: Mutex<HashMap<fileid3, CachedDirEntry>>,
     read_only: bool,
     /// Server start time in ms, stamped in every file handle.
     generation: u64,
@@ -35,12 +77,71 @@ impl NFSAdapter {
         Self {
             virtual_fs,
             handle_pool: Arc::new(Mutex::new(HandlePool::new())),
+            directory_listings: Mutex::new(HashMap::new()),
             read_only,
             generation: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(1, |elapsed| elapsed.as_millis() as u64),
             path_handles: cfg!(windows),
         }
+    }
+
+    /// A directory snapshot for an NFS enumeration. A zero cookie starts a
+    /// fresh enumeration (picking up local and remote changes); nonzero
+    /// cookies reuse the snapshot captured for its first page.
+    async fn directory_listing(
+        &self,
+        dirid: fileid3,
+        start_after: fileid3,
+    ) -> Result<(Arc<CachedDirListing>, usize), nfsstat3> {
+        if start_after != 0 {
+            let now = Instant::now();
+            let cached = {
+                let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
+                listings.get_mut(&dirid).map(|cached| {
+                    cached.used_at = now;
+                    (cached.listing.clone(), cached.cursor)
+                })
+            };
+            if let Some((listing, cursor)) = cached {
+                let skip = match cursor {
+                    Some((cookie, next)) if cookie == start_after => next,
+                    _ => listing.skip_after(start_after),
+                };
+                return Ok((listing, skip));
+            }
+        }
+        let entries = self
+            .virtual_fs
+            .collect_dir_entries_mapped(dirid, |_index, ino, name, attr| ListingEntry {
+                ino,
+                name,
+                attr: attr.map(|attr| vfs_attr_to_nfs(&attr)).unwrap_or_default(),
+            })
+            .await
+            .map_err(errno_to_nfs)?;
+        let listing = Arc::new(CachedDirListing { entries });
+        let skip = listing.skip_after(start_after);
+        let now = Instant::now();
+        let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
+        if listings.len() >= DIR_LISTING_CACHE_CAPACITY && !listings.contains_key(&dirid) {
+            let oldest = listings
+                .iter()
+                .min_by_key(|(_, cached)| cached.used_at)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                listings.remove(&oldest);
+            }
+        }
+        listings.insert(
+            dirid,
+            CachedDirEntry {
+                listing: listing.clone(),
+                used_at: now,
+                cursor: None,
+            },
+        );
+        Ok((listing, skip))
     }
 
     /// Evict a handle: flush dirty data, then release.
@@ -254,33 +355,33 @@ impl NFSFileSystem for NFSAdapter {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        let entries = self.virtual_fs.readdir(dirid).await.map_err(errno_to_nfs)?;
-        let skip = if start_after > 0 {
-            entries
-                .iter()
-                .position(|e| e.ino == start_after)
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let page: Vec<DirEntry> = entries[skip..]
+        let (listing, skip) = self.directory_listing(dirid, start_after).await?;
+        let end_index = skip.saturating_add(max_entries).min(listing.entries.len());
+        let page: Vec<DirEntry> = listing.entries[skip..end_index]
             .iter()
-            .take(max_entries)
-            .map(|e| {
-                let attr = self
-                    .virtual_fs
-                    .getattr(e.ino)
-                    .map(|a| vfs_attr_to_nfs(&a))
-                    .unwrap_or_default();
-                DirEntry {
-                    fileid: e.ino,
-                    name: e.name.clone().into_bytes().into(),
-                    attr,
-                }
+            .map(|entry| DirEntry {
+                fileid: entry.ino,
+                name: entry.name.as_bytes().to_vec().into(),
+                attr: entry.attr,
             })
             .collect();
-        let end = skip + page.len() >= entries.len();
+        let end = end_index >= listing.entries.len();
+        {
+            let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
+            let current = listings
+                .get(&dirid)
+                .is_some_and(|cached| Arc::ptr_eq(&cached.listing, &listing));
+            if current {
+                if end {
+                    listings.remove(&dirid);
+                } else if end_index > skip
+                    && let Some(last) = listing.entries.get(end_index - 1)
+                    && let Some(cached) = listings.get_mut(&dirid)
+                {
+                    cached.cursor = Some((last.ino, end_index));
+                }
+            }
+        }
         Ok(ReadDirResult { entries: page, end })
     }
 
@@ -1121,6 +1222,7 @@ fn nfstime_to_system_time(t: nfstime3) -> SystemTime {
 mod tests {
     use super::*;
     use crate::test_mocks::{MockHub, MockXet, TestOpts, make_test_vfs};
+    use std::time::{Duration, Instant};
 
     /// Regression: a WRITE that arrives after a prior READ has populated the
     /// pool with a Lazy/read-only handle must NOT surface as `NFS3ERR_STALE`.
@@ -1324,6 +1426,171 @@ mod tests {
                 "slow path must have inserted a writable handle"
             );
         });
+    }
+
+    #[test]
+    fn directory_pages_are_stable_and_new_enumeration_refreshes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = MockHub::new();
+        for name in ["a", "b", "c"] {
+            hub.add_file(name, 10, None, None);
+        }
+        let vfs = make_test_vfs(
+            hub.clone(),
+            MockXet::new(),
+            TestOpts {
+                metadata_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            &rt,
+        );
+        let adapter = NFSAdapter::new(vfs, true);
+        let page = |start_after, max_entries| -> (Vec<(u64, String)>, bool) {
+            let result = rt
+                .block_on(NFSFileSystem::readdir(
+                    &adapter,
+                    adapter.root_dir(),
+                    start_after,
+                    max_entries,
+                ))
+                .unwrap();
+            (
+                result
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.fileid, String::from_utf8(entry.name.0).unwrap()))
+                    .collect(),
+                result.end,
+            )
+        };
+        let before = hub.list_tree_call_count();
+        let (first, end) = page(0, 3);
+        assert!(!end);
+        assert_eq!(
+            first.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            [".", "..", "a"]
+        );
+        let cookie = first.last().unwrap().0;
+
+        hub.remove_file("a");
+        hub.remove_file("b");
+        hub.add_file("renamed", 10, None, None);
+        let (continuation, end) = page(cookie, 10);
+        assert!(end);
+        assert_eq!(
+            continuation.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert_eq!(hub.list_tree_call_count(), before + 1, "continuations never relist");
+
+        let (fresh, end) = page(0, 10);
+        assert!(end);
+        assert_eq!(
+            fresh.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            [".", "..", "c", "renamed"]
+        );
+        assert_eq!(hub.list_tree_call_count(), before + 2);
+    }
+
+    #[test]
+    #[ignore = "release-mode NFS directory paging benchmark"]
+    fn bench_nfs_directory_pages() {
+        const FILES: usize = 20_000;
+        const PAGE: usize = 64;
+
+        /// The previous per-page implementation: re-list and re-copy the
+        /// whole directory on every READDIR reply.
+        async fn legacy_all(adapter: &NFSAdapter, files: usize) -> usize {
+            let mut count = 0;
+            let mut start_after = 0;
+            loop {
+                let entries = adapter.virtual_fs.readdir(adapter.root_dir()).await.unwrap();
+                let skip = if start_after > 0 {
+                    entries
+                        .iter()
+                        .position(|entry| entry.ino == start_after)
+                        .map(|index| index + 1)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let page: Vec<DirEntry> = entries[skip..]
+                    .iter()
+                    .take(PAGE)
+                    .map(|entry| DirEntry {
+                        fileid: entry.ino,
+                        name: entry.name.clone().into_bytes().into(),
+                        attr: adapter
+                            .virtual_fs
+                            .getattr(entry.ino)
+                            .map(|attr| vfs_attr_to_nfs(&attr))
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                let end = skip + page.len() >= entries.len();
+                let last = page.last().map(|entry| entry.fileid);
+                count += page.len();
+                assert!(count <= files + 2);
+                if end {
+                    return count;
+                }
+                start_after = last.expect("non-empty page");
+            }
+        }
+
+        async fn paged_all(adapter: &NFSAdapter) -> usize {
+            let mut count = 0;
+            let mut start_after = 0;
+            loop {
+                let result = NFSFileSystem::readdir(adapter, adapter.root_dir(), start_after, PAGE)
+                    .await
+                    .unwrap();
+                let last = result.entries.last().map(|entry| entry.fileid);
+                count += result.entries.len();
+                if result.end {
+                    return count;
+                }
+                start_after = last.expect("non-empty page");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = MockHub::new();
+        for i in 0..FILES {
+            hub.add_file(&format!("file-{i:05}"), 10, None, None);
+        }
+        let vfs = make_test_vfs(
+            hub,
+            MockXet::new(),
+            TestOpts {
+                metadata_ttl: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            &rt,
+        );
+        let adapter = NFSAdapter::new(vfs, true);
+        for _ in 0..3 {
+            let legacy = rt.block_on(async {
+                let start = Instant::now();
+                assert_eq!(legacy_all(&adapter, FILES).await, FILES + 2);
+                start.elapsed()
+            });
+            let paged = rt.block_on(async {
+                let start = Instant::now();
+                assert_eq!(paged_all(&adapter).await, FILES + 2);
+                start.elapsed()
+            });
+            eprintln!(
+                "NFS {FILES} files, {PAGE} entries/reply: legacy full-list {legacy:?}, paged snapshot {paged:?} ({:.1}x)",
+                legacy.as_secs_f64() / paged.as_secs_f64()
+            );
+        }
     }
 
     #[test]

@@ -116,12 +116,59 @@ impl WindowSource for Arc<dyn Client> {
 /// Chunk ranges to fetch, keyed by the index of the signed range that holds them.
 type BySignedRange = HashMap<usize, Vec<(u32, u32)>>;
 
-/// A window's plan, with the serialized size of every chunk of its terms.
+/// Sorted serialized byte offsets of one xorb's chunks, so a sub-range's
+/// byte offset is one binary search plus one subtraction instead of summing
+/// every chunk from the signed range's start on every plan.
+struct XorbChunkIndex {
+    chunks: Vec<u32>,
+    prefix: Vec<u64>,
+}
+
+impl XorbChunkIndex {
+    fn new(mut sizes: Vec<(u32, u32)>) -> Self {
+        sizes.sort_unstable_by_key(|(chunk, _)| *chunk);
+        let mut chunks = Vec::with_capacity(sizes.len());
+        let mut prefix = Vec::with_capacity(sizes.len() + 1);
+        prefix.push(0);
+        let mut total = 0u64;
+        for (chunk, size) in sizes {
+            chunks.push(chunk);
+            total += u64::from(size);
+            prefix.push(total);
+        }
+        Self { chunks, prefix }
+    }
+
+    /// Sum of serialized sizes for chunks in `[start, end)`, when every chunk
+    /// in the range is known from the layout.
+    fn sum(&self, start: u32, end: u32) -> Option<u64> {
+        if start >= end {
+            return Some(0);
+        }
+        let index = self.chunks.binary_search(&start).ok()?;
+        let count = (end - start) as usize;
+        let last = index.checked_add(count)?.checked_sub(1)?;
+        if last >= self.chunks.len() || self.chunks[last] != end - 1 {
+            return None;
+        }
+        Some(self.prefix[index + count] - self.prefix[index])
+    }
+}
+
+/// A window's plan, pre-indexed for fast derivation of ranges inside it.
 pub struct Window {
     start: u64,
     plan: QueryReconstructionResponseV2,
-    layout: ChunkLayoutResponse,
-    serialized: HashMap<(HexMerkleHash, u32), u32>,
+    /// Cumulative unpacked end offset of each term, relative to the first term.
+    term_ends: Vec<u64>,
+    /// Start of each term's chunk offsets in `chunk_ends` (one extra at the end).
+    term_chunk_starts: Vec<usize>,
+    /// Cumulative uncompressed end offset of each chunk, relative to its term.
+    chunk_ends: Vec<u64>,
+    /// Signed fetch location `(fetch entry, signed range index)` for each term.
+    term_signed: Vec<Option<(usize, usize)>>,
+    /// Per-xorb serialized chunk prefix sums.
+    xorb_index: HashMap<HexMerkleHash, XorbChunkIndex>,
     fetched_at: Instant,
 }
 
@@ -145,6 +192,11 @@ impl Window {
             return Err("chunk layout does not match the plan");
         }
         let mut serialized = HashMap::new();
+        let mut term_ends = Vec::with_capacity(plan.terms.len());
+        let mut term_chunk_starts = Vec::with_capacity(layout.terms.len() + 1);
+        term_chunk_starts.push(0);
+        let mut chunk_ends = Vec::new();
+        let mut total = 0u64;
         for (term, term_layout) in plan.terms.iter().zip(&layout.terms) {
             let chunks = (term.range.end - term.range.start) as usize;
             let Some(sizes) = term_layout.serialized.as_ref() else {
@@ -160,12 +212,54 @@ impl Window {
             for (chunk, size) in (term.range.start..term.range.end).zip(sizes) {
                 serialized.insert((term.hash, chunk), *size);
             }
+            total = total
+                .checked_add(u64::from(term.unpacked_length))
+                .ok_or("window plan offset overflow")?;
+            term_ends.push(total);
+            let mut chunk_total = 0u64;
+            for size in &term_layout.uncompressed {
+                chunk_total = chunk_total
+                    .checked_add(u64::from(*size))
+                    .ok_or("window plan offset overflow")?;
+                chunk_ends.push(chunk_total);
+            }
+            term_chunk_starts.push(chunk_ends.len());
         }
+        let mut grouped_sizes: HashMap<HexMerkleHash, Vec<(u32, u32)>> = HashMap::new();
+        for ((hash, chunk), size) in serialized {
+            grouped_sizes.entry(hash).or_default().push((chunk, size));
+        }
+        let xorb_index = grouped_sizes
+            .into_iter()
+            .map(|(hash, sizes)| (hash, XorbChunkIndex::new(sizes)))
+            .collect();
+        let term_signed = plan
+            .terms
+            .iter()
+            .map(|term| {
+                plan.xorbs
+                    .get(&term.hash)?
+                    .iter()
+                    .enumerate()
+                    .find_map(|(entry, fetch)| {
+                        fetch
+                            .ranges
+                            .iter()
+                            .position(|signed| {
+                                signed.chunks.start <= term.range.start && term.range.end <= signed.chunks.end
+                            })
+                            .map(|index| (entry, index))
+                    })
+            })
+            .collect();
         Ok(Self {
             start,
             plan,
-            layout,
-            serialized,
+            term_ends,
+            term_chunk_starts,
+            chunk_ends,
+            term_signed,
+            xorb_index,
             fetched_at,
         })
     }
@@ -183,75 +277,67 @@ impl Window {
     }
 
     fn offset_in(&self, hash: &HexMerkleHash, signed: &XorbRangeDescriptor, chunk: u32) -> Option<u64> {
-        let sizes: Option<u64> = (signed.chunks.start..chunk)
-            .map(|c| self.serialized.get(&(*hash, c)).map(|size| *size as u64))
-            .sum();
-        Some(signed.bytes.start + sizes?)
+        let sizes = self.xorb_index.get(hash)?.sum(signed.chunks.start, chunk)?;
+        signed.bytes.start.checked_add(sizes)
     }
 
     /// The plan CAS would return for `range`, which lies in this window. `None` when it
     /// cannot be derived; `Some(None)` past the end of the file, as CAS answers.
     fn derive(&self, range: FileRange) -> Option<Option<QueryReconstructionResponseV2>> {
         let plan = &self.plan;
+        let base = self.start.checked_sub(plan.offset_into_first_range)?;
+        let first_term = self
+            .term_ends
+            .partition_point(|&end| base.saturating_add(end) <= range.start);
         let mut terms = Vec::new();
         let mut offset_into_first_range = 0;
         // Chunk ranges to fetch, per xorb and fetch entry of the window.
         let mut fetches: HashMap<(HexMerkleHash, usize), BySignedRange> = HashMap::new();
-        let mut term_start = self.start.checked_sub(plan.offset_into_first_range)?;
-        for (term, term_layout) in plan.terms.iter().zip(&self.layout.terms) {
-            let term_end = term_start + term.unpacked_length as u64;
+        for index in first_term..plan.terms.len() {
+            let term = &plan.terms[index];
+            let term_start = base.checked_add(if index == 0 { 0 } else { self.term_ends[index - 1] })?;
+            let term_end = base.checked_add(self.term_ends[index])?;
             if term_end <= range.start {
-                term_start = term_end;
                 continue;
             }
             if term_start >= range.end {
                 break;
             }
-            let mut first = None;
-            let mut last = 0;
-            let mut chunk_start = term_start;
-            for (index, size) in term_layout.uncompressed.iter().enumerate() {
-                if chunk_start >= range.end {
-                    break;
-                }
-                let chunk_end = chunk_start + *size as u64;
-                if first.is_none() && chunk_end > range.start {
-                    first = Some((index, chunk_start));
-                }
-                last = index;
-                chunk_start = chunk_end;
+            let chunk_range = self.term_chunk_starts[index]..self.term_chunk_starts[index + 1];
+            let chunk_ends = &self.chunk_ends[chunk_range];
+            if chunk_ends.is_empty() {
+                return None;
             }
-            let (first, first_start) = first?;
+            let rel_start = range.start.saturating_sub(term_start);
+            let first = chunk_ends.partition_point(|&end| end <= rel_start);
+            if first >= chunk_ends.len() {
+                return None;
+            }
+            let rel_end = range.end.saturating_sub(term_start);
+            let last_exclusive = 1 + chunk_ends[..chunk_ends.len() - 1].partition_point(|&end| end < rel_end);
+            let last = last_exclusive.checked_sub(1)?;
+            if last < first || last >= chunk_ends.len() {
+                return None;
+            }
+            let first_chunk_start = if first == 0 { 0 } else { chunk_ends[first - 1] };
+            let first_start = term_start.checked_add(first_chunk_start)?;
             if terms.is_empty() {
-                offset_into_first_range = range.start - first_start;
+                offset_into_first_range = range.start.checked_sub(first_start)?;
             }
             let chunks = ChunkRange::new(term.range.start + first as u32, term.range.start + last as u32 + 1);
+            let unpacked_length = u32::try_from(chunk_ends[last].checked_sub(first_chunk_start)?).ok()?;
             terms.push(XorbReconstructionTerm {
                 hash: term.hash,
                 range: chunks,
-                unpacked_length: term_layout.uncompressed[first..=last].iter().sum(),
+                unpacked_length,
             });
-            let (entry, index) = plan
-                .xorbs
-                .get(&term.hash)?
-                .iter()
-                .enumerate()
-                .find_map(|(entry, fetch)| {
-                    fetch
-                        .ranges
-                        .iter()
-                        .position(|signed| {
-                            signed.chunks.start <= term.range.start && term.range.end <= signed.chunks.end
-                        })
-                        .map(|index| (entry, index))
-                })?;
+            let (entry, signed_index) = self.term_signed[index]?;
             fetches
                 .entry((term.hash, entry))
                 .or_default()
-                .entry(index)
+                .entry(signed_index)
                 .or_default()
                 .push((chunks.start, chunks.end));
-            term_start = term_end;
         }
         if terms.is_empty() {
             // Like CAS: an empty plan only for an empty file read from its start.
@@ -700,6 +786,26 @@ mod tests {
         fn window(&self, start: u64) -> Window {
             let range = FileRange::new(start, start + WINDOW);
             Window::new(start, self.plan(range).unwrap(), self.layout(range), Instant::now()).unwrap()
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode window plan benchmark"]
+    fn bench_window_random_range_plans() {
+        let file = File {
+            xorbs: vec![Xorb::new(7, 2048)],
+            terms: vec![(0, 0, 2048)],
+        };
+        let size = file.size();
+        let window = file.window(0);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for i in 0..2000u64 {
+                let offset = ((i * 7919) % (size - 4096) / 4096) * 4096 + 8;
+                let plan = window.derive(FileRange::new(offset, offset + 4096)).expect("derivable");
+                assert!(plan.is_some());
+            }
+            eprintln!("2000 random 4 KiB window plans: {:?}", start.elapsed());
         }
     }
 
