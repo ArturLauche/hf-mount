@@ -175,8 +175,16 @@ impl InodeEntry {
     }
 
     /// Append a child to this directory and register it in the lookup index.
-    /// `name` is moved into both structures (shared `Arc`).
+    /// `name` is moved into both structures (shared `Arc`). If a stale edge
+    /// with the same ino or name already exists, replace it so the maps and
+    /// `children` vector stay one-to-one.
     pub fn add_child(&mut self, ino: u64, name: Arc<str>) {
+        if self.child_positions.contains_key(&ino) {
+            self.remove_child_by_ino(ino);
+        }
+        if let Some(existing) = self.child_index.get(&name).copied() {
+            self.remove_child_by_ino(existing);
+        }
         self.child_positions.insert(ino, self.children.len());
         self.child_index.insert(name.clone(), ino);
         self.children.push(DirChild { ino, name });
@@ -2896,5 +2904,33 @@ mod tests {
         let a2 = mk_file(&mut table, "a.txt");
         assert_child_index_consistent(&table);
         assert_eq!(table.lookup_child(ROOT_INODE, "a.txt").map(|e| e.inode), Some(a2));
+
+        // Stale duplicate edges must not leave zombie children or desync maps.
+        let c = table.lookup_child(ROOT_INODE, "c.txt").unwrap().inode;
+        {
+            let root = table.get_mut(ROOT_INODE).unwrap();
+            root.add_child(a2, Arc::from("duplicate-a"));
+        }
+        assert_child_index_consistent(&table);
+        assert_eq!(table.get(ROOT_INODE).unwrap().children.len(), 2);
+        assert_eq!(table.lookup_child(ROOT_INODE, "duplicate-a").map(|e| e.inode), Some(a2));
+        assert!(table.lookup_child(ROOT_INODE, "a.txt").is_none());
+
+        {
+            let root = table.get_mut(ROOT_INODE).unwrap();
+            root.add_child(a2, Arc::from("c.txt"));
+        }
+        assert_child_index_consistent(&table);
+        assert_eq!(table.get(ROOT_INODE).unwrap().children.len(), 1);
+        assert_eq!(table.lookup_child(ROOT_INODE, "c.txt").map(|e| e.inode), Some(a2));
+        assert!(table.lookup_child(ROOT_INODE, "duplicate-a").is_none());
+        assert!(
+            !table
+                .get(ROOT_INODE)
+                .unwrap()
+                .children
+                .iter()
+                .any(|child| child.ino == c)
+        );
     }
 }

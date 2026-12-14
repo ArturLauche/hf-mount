@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use nfsserve::nfs::{
@@ -16,10 +16,15 @@ use crate::daemon::DaemonGuard;
 use crate::virtual_fs::inode::InodeKind;
 use crate::virtual_fs::{VirtualFs, VirtualFsAttr};
 
-/// Number of directory enumerations whose snapshot is kept. NFSv3 has no
-/// opendir/close RPC, so a snapshot is dropped when its last page is served
-/// and abandoned enumerations fall out LRU-style past this cap.
-const DIR_LISTING_CACHE_CAPACITY: usize = 64;
+/// Cache bounds for directory snapshots. NFSv3 has no opendir/close RPC, so
+/// snapshots are retained until idle expiry or LRU eviction instead of being
+/// dropped when the adapter reaches the final directory entry: nfsserve's
+/// READDIRPLUS handler can truncate a page to its wire size limits and ask
+/// for the remainder with a continuation cookie from inside that page.
+const DIR_LISTING_TTL: Duration = Duration::from_secs(5 * 60);
+const DIR_LISTING_DIRECTORY_LIMIT: usize = 256;
+const DIR_LISTINGS_PER_DIRECTORY: usize = 8;
+const DIR_LISTING_ENTRY_LIMIT: usize = 250_000;
 
 struct ListingEntry {
     ino: u64,
@@ -32,19 +37,28 @@ struct ListingEntry {
 /// remote changes cannot shift or repeat entries mid-listing.
 struct CachedDirListing {
     entries: Vec<ListingEntry>,
+    /// First index of each inode. The NFSv3 cookie is the entry's fileid;
+    /// `.` and `..` share the directory's own id in the root, so keeping
+    /// the first occurrence matches the previous linear-scan behavior.
+    positions: HashMap<fileid3, usize>,
 }
 
 impl CachedDirListing {
+    fn new(entries: Vec<ListingEntry>) -> Self {
+        let mut positions = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            positions.entry(entry.ino).or_insert(index);
+        }
+        Self { entries, positions }
+    }
+
     /// Index to resume at after `start_after`, matching the previous
     /// linear-scan behavior for missing cookies.
     fn skip_after(&self, start_after: fileid3) -> usize {
         if start_after == 0 {
             0
         } else {
-            self.entries
-                .iter()
-                .position(|entry| entry.ino == start_after)
-                .map_or(0, |index| index + 1)
+            self.positions.get(&start_after).map_or(0, |index| index + 1)
         }
     }
 }
@@ -52,9 +66,15 @@ impl CachedDirListing {
 struct CachedDirEntry {
     listing: Arc<CachedDirListing>,
     used_at: Instant,
-    /// Next index after the last cookie served. Sequential paging (the
-    /// common case) advances without searching the snapshot.
-    cursor: Option<(fileid3, usize)>,
+}
+
+type DirectoryListings = HashMap<fileid3, Vec<CachedDirEntry>>;
+
+fn prune_expired_listings(listings: &mut DirectoryListings, now: Instant) {
+    listings.retain(|_, entries| {
+        entries.retain(|entry| now.saturating_duration_since(entry.used_at) < DIR_LISTING_TTL);
+        !entries.is_empty()
+    });
 }
 
 // ── NFS Adapter ────────────────────────────────────────────────────────
@@ -62,7 +82,7 @@ struct CachedDirEntry {
 pub struct NFSAdapter {
     virtual_fs: Arc<VirtualFs>,
     handle_pool: Arc<Mutex<HandlePool>>,
-    directory_listings: Mutex<HashMap<fileid3, CachedDirEntry>>,
+    directory_listings: Mutex<DirectoryListings>,
     read_only: bool,
     /// Server start time in ms, stamped in every file handle.
     generation: u64,
@@ -87,8 +107,10 @@ impl NFSAdapter {
     }
 
     /// A directory snapshot for an NFS enumeration. A zero cookie starts a
-    /// fresh enumeration (picking up local and remote changes); nonzero
-    /// cookies reuse the snapshot captured for its first page.
+    /// fresh enumeration (picking up local and remote changes) and adds a
+    /// snapshot, so concurrent enumerations of one directory do not replace
+    /// each other. Nonzero cookies reuse any retained snapshot containing the
+    /// cookie; callers fall back to a fresh snapshot when none does.
     async fn directory_listing(
         &self,
         dirid: fileid3,
@@ -98,17 +120,23 @@ impl NFSAdapter {
             let now = Instant::now();
             let cached = {
                 let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
-                listings.get_mut(&dirid).map(|cached| {
-                    cached.used_at = now;
-                    (cached.listing.clone(), cached.cursor)
-                })
+                prune_expired_listings(&mut listings, now);
+                let mut found = None;
+                if let Some(entries) = listings.get_mut(&dirid) {
+                    if let Some(entry) = entries
+                        .iter_mut()
+                        .filter(|entry| entry.listing.positions.contains_key(&start_after))
+                        .max_by_key(|entry| entry.used_at)
+                    {
+                        entry.used_at = now;
+                        let listing = entry.listing.clone();
+                        found = Some((listing.clone(), listing.skip_after(start_after)));
+                    }
+                }
+                found
             };
-            if let Some((listing, cursor)) = cached {
-                let skip = match cursor {
-                    Some((cookie, next)) if cookie == start_after => next,
-                    _ => listing.skip_after(start_after),
-                };
-                return Ok((listing, skip));
+            if let Some(found) = cached {
+                return Ok(found);
             }
         }
         let entries = self
@@ -120,27 +148,58 @@ impl NFSAdapter {
             })
             .await
             .map_err(errno_to_nfs)?;
-        let listing = Arc::new(CachedDirListing { entries });
+        let listing = Arc::new(CachedDirListing::new(entries));
         let skip = listing.skip_after(start_after);
         let now = Instant::now();
+        let new_entries = listing.entries.len();
         let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
-        if listings.len() >= DIR_LISTING_CACHE_CAPACITY && !listings.contains_key(&dirid) {
-            let oldest = listings
+        prune_expired_listings(&mut listings, now);
+        let max_other_entries = DIR_LISTING_ENTRY_LIMIT.saturating_sub(new_entries);
+        loop {
+            let total_entries: usize = listings
+                .values()
+                .flatten()
+                .map(|entry| entry.listing.entries.len())
+                .sum();
+            let over_entries = total_entries > max_other_entries;
+            let over_directories = !listings.contains_key(&dirid) && listings.len() >= DIR_LISTING_DIRECTORY_LIMIT;
+            if !over_entries && !over_directories {
+                break;
+            }
+            let Some((oldest_dir, oldest_index)) = listings
                 .iter()
-                .min_by_key(|(_, cached)| cached.used_at)
-                .map(|(key, _)| *key);
-            if let Some(oldest) = oldest {
-                listings.remove(&oldest);
+                .flat_map(|(dir, entries)| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(move |(index, entry)| (*dir, index, entry.used_at))
+                })
+                .min_by_key(|(_, _, used_at)| *used_at)
+                .map(|(dir, index, _)| (dir, index))
+            else {
+                break;
+            };
+            if let Some(entries) = listings.get_mut(&oldest_dir) {
+                entries.remove(oldest_index);
+                if entries.is_empty() {
+                    listings.remove(&oldest_dir);
+                }
             }
         }
-        listings.insert(
-            dirid,
-            CachedDirEntry {
-                listing: listing.clone(),
-                used_at: now,
-                cursor: None,
-            },
-        );
+        let entries = listings.entry(dirid).or_default();
+        entries.push(CachedDirEntry {
+            listing: listing.clone(),
+            used_at: now,
+        });
+        while entries.len() > DIR_LISTINGS_PER_DIRECTORY {
+            let oldest_index = entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(index, _)| index)
+                .expect("entries is non-empty");
+            entries.remove(oldest_index);
+        }
         Ok((listing, skip))
     }
 
@@ -366,22 +425,6 @@ impl NFSFileSystem for NFSAdapter {
             })
             .collect();
         let end = end_index >= listing.entries.len();
-        {
-            let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
-            let current = listings
-                .get(&dirid)
-                .is_some_and(|cached| Arc::ptr_eq(&cached.listing, &listing));
-            if current {
-                if end {
-                    listings.remove(&dirid);
-                } else if end_index > skip
-                    && let Some(last) = listing.entries.get(end_index - 1)
-                    && let Some(cached) = listings.get_mut(&dirid)
-                {
-                    cached.cursor = Some((last.ino, end_index));
-                }
-            }
-        }
         Ok(ReadDirResult { entries: page, end })
     }
 
@@ -1493,6 +1536,139 @@ mod tests {
             [".", "..", "c", "renamed"]
         );
         assert_eq!(hub.list_tree_call_count(), before + 2);
+    }
+
+    #[test]
+    fn concurrent_directory_enumerations_keep_their_snapshots() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = MockHub::new();
+        for name in ["a", "b", "c", "d"] {
+            hub.add_file(name, 10, None, None);
+        }
+        let vfs = make_test_vfs(
+            hub.clone(),
+            MockXet::new(),
+            TestOpts {
+                metadata_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            &rt,
+        );
+        let adapter = NFSAdapter::new(vfs, true);
+        let page = |start_after, max_entries| -> (Vec<(u64, String)>, bool) {
+            let result = rt
+                .block_on(NFSFileSystem::readdir(
+                    &adapter,
+                    adapter.root_dir(),
+                    start_after,
+                    max_entries,
+                ))
+                .unwrap();
+            (
+                result
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.fileid, String::from_utf8(entry.name.0).unwrap()))
+                    .collect(),
+                result.end,
+            )
+        };
+
+        let before = hub.list_tree_call_count();
+        let (first, end) = page(0, 3);
+        assert!(!end);
+        let first_cookie = first.last().unwrap().0;
+
+        // A second zero-cookie enumeration starts while the first is active.
+        hub.remove_file("a");
+        hub.add_file("z", 10, None, None);
+        hub.add_file("y", 10, None, None);
+        let (second, end) = page(0, 6);
+        assert!(!end);
+        assert_eq!(
+            second.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            [".", "..", "b", "c", "d", "z"]
+        );
+        let second_cookie = second.last().unwrap().0;
+
+        // Both enumerations resume from their own snapshot without re-listing.
+        let (old_tail, end) = page(first_cookie, 10);
+        assert!(end);
+        assert_eq!(
+            old_tail.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            ["b", "c", "d"]
+        );
+        let (new_tail, end) = page(second_cookie, 10);
+        assert!(end);
+        assert_eq!(
+            new_tail.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            ["y"]
+        );
+        assert_eq!(hub.list_tree_call_count(), before + 2);
+    }
+
+    #[test]
+    fn snapshot_survives_adapter_final_page_for_truncated_reply() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = MockHub::new();
+        for name in ["a", "b", "c", "d"] {
+            hub.add_file(name, 10, None, None);
+        }
+        let vfs = make_test_vfs(
+            hub.clone(),
+            MockXet::new(),
+            TestOpts {
+                metadata_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            &rt,
+        );
+        let adapter = NFSAdapter::new(vfs, true);
+        let page = |start_after, max_entries| -> (Vec<(u64, String)>, bool) {
+            let result = rt
+                .block_on(NFSFileSystem::readdir(
+                    &adapter,
+                    adapter.root_dir(),
+                    start_after,
+                    max_entries,
+                ))
+                .unwrap();
+            (
+                result
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.fileid, String::from_utf8(entry.name.0).unwrap()))
+                    .collect(),
+                result.end,
+            )
+        };
+
+        let before = hub.list_tree_call_count();
+        let (all, end) = page(0, 10);
+        assert!(end);
+        assert_eq!(all.len(), 6);
+        let transmitted_cookie = all[3].0; // "b" in ".", "..", "a", "b", "c", "d"
+
+        // The transport truncates that reply after "b" and asks for the rest.
+        hub.remove_file("c");
+        hub.add_file("z", 10, None, None);
+        let (tail, end) = page(transmitted_cookie, 10);
+        assert!(end);
+        assert_eq!(
+            tail.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            ["c", "d"]
+        );
+        assert_eq!(
+            hub.list_tree_call_count(),
+            before + 1,
+            "truncated continuation must reuse the retained snapshot"
+        );
     }
 
     #[test]
