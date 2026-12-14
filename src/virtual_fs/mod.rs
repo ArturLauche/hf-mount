@@ -971,10 +971,15 @@ impl VirtualFs {
                 })
                 .map(|c| c.ino)
                 .collect();
+            let stale: Vec<u64> = stale
+                .into_iter()
+                .filter(|&ino| {
+                    !inodes.has_dirty_or_open_descendants(ino) && !inodes.has_locally_created_descendants(ino)
+                })
+                .collect();
+            inodes.detach_children_for_removal(parent_ino, &stale);
             for ino in stale {
-                if !inodes.has_dirty_or_open_descendants(ino) && !inodes.has_locally_created_descendants(ino) {
-                    inodes.remove(ino);
-                }
+                inodes.remove(ino);
             }
         }
 
@@ -1785,6 +1790,49 @@ impl VirtualFs {
 
     pub async fn readdir(&self, ino: u64) -> VirtualFsResult<Vec<VirtualFsDirEntry>> {
         self.collect_dir_entries(ino, ToString::to_string).await
+    }
+
+    /// Snapshot one directory under a single inode-table read lock, letting
+    /// the caller build its own entries from the inode, shared name and
+    /// attributes. NFS uses this to cache a paginated enumeration without a
+    /// getattr lock hop per returned entry or an intermediate entry vector.
+    #[cfg(feature = "nfs")]
+    pub(crate) async fn collect_dir_entries_mapped<T>(
+        &self,
+        ino: u64,
+        mut make: impl FnMut(usize, u64, Arc<str>, Option<VirtualFsAttr>) -> T,
+    ) -> VirtualFsResult<Vec<T>> {
+        debug!("readdir mapped: ino={}", ino);
+
+        self.ensure_children_loaded(ino).await?;
+
+        let inodes = self.inode_table.read().expect("inodes poisoned");
+        let entry = inodes.get(ino).ok_or(libc::ENOENT)?;
+        let mut entries = Vec::with_capacity(2 + entry.children.len());
+        entries.push(make(
+            0,
+            ino,
+            Arc::from("."),
+            inodes.get(ino).map(|e| self.make_vfs_attr(e)),
+        ));
+        entries.push(make(
+            1,
+            entry.parent,
+            Arc::from(".."),
+            inodes.get(entry.parent).map(|e| self.make_vfs_attr(e)),
+        ));
+        for child_ref in &entry.children {
+            if let Some(child) = inodes.get(child_ref.ino) {
+                let index = entries.len();
+                entries.push(make(
+                    index,
+                    child.inode,
+                    child_ref.name.clone(),
+                    Some(self.make_vfs_attr(child)),
+                ));
+            }
+        }
+        Ok(entries)
     }
 
     /// Full-list callers own their names. A long-lived FUSE listing can
