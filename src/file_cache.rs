@@ -151,7 +151,11 @@ impl FileCache {
         // hash is a bug and would silently collide all such items in one shard.
         debug_assert!(hash.len() >= 2, "file_cache hash too short: {hash:?}");
         let prefix = if hash.len() >= 2 { &hash[..2] } else { "_" };
-        self.root.join(prefix).join(hash)
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + prefix.len() + hash.len() + 2);
+        path.push(&self.root);
+        path.push(prefix);
+        path.push(hash);
+        path
     }
 
     fn next_tick(&self) -> u64 {
@@ -163,6 +167,37 @@ impl FileCache {
             return false;
         }
         self.state.read().await.items.contains_key(hash)
+    }
+
+    pub(crate) fn fits(&self, size: u64) -> bool {
+        size <= self.capacity
+    }
+
+    /// Reuse a completed fill without counting a new open. Keep the fd only
+    /// for this read so eviction can reclaim the file while the handle lives.
+    /// On a stale entry (file vanished or unreadable), the entry is forgotten.
+    pub(crate) async fn open_populated(&self, hash: &str, size: u64) -> Option<fs::File> {
+        if hash.is_empty() {
+            return None;
+        }
+        let path = {
+            // Don't queue a range read behind a cache eviction.
+            let state = self.state.try_read().ok()?;
+            let item = state.items.get(hash)?;
+            if item.size != size {
+                return None;
+            }
+            item.last_access.store(self.next_tick(), Ordering::Relaxed);
+            self.item_path(hash)
+        };
+        match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                warn!("file_cache: open {hash} failed ({e}); forgetting entry");
+                self.forget(hash).await;
+                None
+            }
+        }
     }
 
     /// Open the cached file if present, bumping LRU. Returns `None` on miss.
@@ -228,7 +263,7 @@ impl FileCache {
         // immediately evicted (taking warm entries down with them), so skip
         // them entirely. The post-download size check below is the safety net
         // when `expected_size` was unknown.
-        if expected_size.is_some_and(|s| s > self.capacity) {
+        if expected_size.is_some_and(|s| !self.fits(s)) {
             return Ok(());
         }
 
@@ -578,6 +613,18 @@ mod tests {
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut (&*f), &mut buf).unwrap();
         assert_eq!(buf, b"v2");
+    }
+
+    #[tokio::test]
+    async fn open_populated_forgets_stale_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+        let hash = "deadbeef01";
+        populate_with(&cache, hash, b"data".to_vec()).await;
+        fs::remove_file(cache.item_path(hash)).unwrap();
+
+        assert!(cache.open_populated(hash, 4).await.is_none());
+        assert!(!cache.contains(hash).await);
     }
 
     #[tokio::test]

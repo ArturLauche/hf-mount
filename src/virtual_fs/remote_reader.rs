@@ -25,6 +25,7 @@ use tokio::task::AbortHandle;
 use tracing::{debug, error, warn};
 use xet_data::processing::XetFileInfo;
 
+use crate::file_cache::FileCache;
 use crate::xet::{DownloadStreamOps, XetOps};
 
 /// Unit of caching and fetching.
@@ -363,6 +364,7 @@ impl ReadAheadBudget {
 pub(crate) struct RemoteReader {
     file_info: XetFileInfo,
     file_size: u64,
+    file_cache: Option<Arc<FileCache>>,
     xet: Arc<dyn XetOps>,
     /// Longest wait for the next chunk of a fetch before the attempt fails
     /// (`Duration::ZERO` waits forever).
@@ -410,10 +412,12 @@ impl RemoteReader {
         fetch_timeout: Duration,
         forward_only: bool,
         budget: Arc<ReadAheadBudget>,
+        file_cache: Option<Arc<FileCache>>,
     ) -> Arc<Self> {
         budget.open.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             file_info: XetFileInfo::new(xet_hash, file_size),
+            file_cache,
             file_size,
             xet,
             fetch_timeout,
@@ -445,6 +449,15 @@ impl RemoteReader {
             return Ok((Bytes::new(), offset >= self.file_size));
         }
         let end = (offset + size as u64).min(self.file_size);
+        if let Some(cache) = &self.file_cache
+            && let Some(file) = cache.open_populated(self.file_info.hash(), self.file_size).await
+        {
+            let mut buf = BytesMut::zeroed((end - offset) as usize);
+            if super::read_at(&file, &mut buf, offset).is_ok_and(|n| n == buf.len()) {
+                cache.stats.served(end - offset);
+                return Ok((buf.freeze(), end == self.file_size));
+            }
+        }
         let first = offset / BLOCK_SIZE;
         let last = (end - 1) / BLOCK_SIZE;
 
@@ -590,7 +603,13 @@ impl RemoteReader {
         }
 
         let mut stream = None;
-        if let Some((index, start, end)) = state.track(first, last, self.block_count()) {
+        if let Some((index, start, mut end)) = state.track(first, last, self.block_count()) {
+            // Opening many shards can race each whole-file download with
+            // 64 MiB of lookahead for a header. Keep the normal window for
+            // a lone reader and as soon as a scan advances past block zero.
+            if first == 0 && self.file_cache.is_some() && self.budget.open.load(Ordering::Relaxed) > 1 {
+                end = end.min(start + INITIAL_WINDOW);
+            }
             self.extend_read_ahead(state, index, start, end, &mut runs);
             stream = Some(state.streams[index].id);
         }
@@ -1657,6 +1676,7 @@ mod tests {
             Duration::from_secs(5),
             forward_only,
             ReadAheadBudget::new(MAX_TOTAL_AHEAD_BYTES),
+            None,
         )
     }
 
@@ -1882,6 +1902,45 @@ mod tests {
         }
         let lone = stream_calls(&xet).iter().filter(|call| !call.2).count() as u64;
         assert!(lone <= 2, "{lone} of {records} headers fetched alone");
+    }
+
+    #[tokio::test]
+    async fn file_cache_limits_header_read_ahead_only_until_the_scan_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+        let xet = MockXet::new();
+        let content = vec![0; 32 * BLOCK_SIZE as usize];
+        let lone = reader_with(&xet, &content, |reader| reader.file_cache = Some(cache.clone()));
+        lone.read(0, 4096).await.unwrap();
+        assert_eq!(lone.lock().streams[0].ahead_end, lone.block_count());
+
+        let reader = RemoteReader::new(
+            "hash".into(),
+            content.len() as u64,
+            xet.clone(),
+            Duration::from_secs(5),
+            false,
+            lone.budget.clone(),
+            Some(cache.clone()),
+        );
+        reader.read(0, 4096).await.unwrap();
+        assert_eq!(reader.lock().streams[0].ahead_end, 1 + INITIAL_WINDOW);
+        reader.read(BLOCK_SIZE, 4096).await.unwrap();
+        assert_eq!(reader.lock().streams[0].ahead_end, reader.block_count());
+
+        // A first read spanning several blocks is still a header scan at the
+        // start of the file: clamp its read-ahead too.
+        let multi = RemoteReader::new(
+            "hash".into(),
+            content.len() as u64,
+            xet,
+            Duration::from_secs(5),
+            false,
+            lone.budget.clone(),
+            Some(cache),
+        );
+        multi.read(0, 2 * BLOCK_SIZE as u32).await.unwrap();
+        assert_eq!(multi.lock().streams[0].ahead_end, 2 + INITIAL_WINDOW);
     }
 
     /// A sequential scan requests read-ahead through the chunk cache: short
@@ -2346,6 +2405,7 @@ mod tests {
                 Duration::from_secs(5),
                 false,
                 budget.clone(),
+                None,
             )
         };
         let streaming = new_reader();
@@ -2417,6 +2477,7 @@ mod tests {
                     Duration::from_secs(5),
                     false,
                     budget.clone(),
+                    None,
                 )
             })
             .collect();
@@ -2450,6 +2511,7 @@ mod tests {
                 Duration::from_secs(5),
                 false,
                 budget.clone(),
+                None,
             )
         };
         let first = new_reader();
@@ -2521,6 +2583,7 @@ mod tests {
                 Duration::from_secs(5),
                 false,
                 budget.clone(),
+                None,
             )
         };
         let (idle, busy) = (new_reader(), new_reader());
@@ -2690,6 +2753,7 @@ mod tests {
                         Duration::from_secs(30),
                         false,
                         budget.clone(),
+                        None,
                     );
                     let content = content.clone();
                     tokio::spawn(async move {
