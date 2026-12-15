@@ -435,26 +435,36 @@ struct FlushItem {
     prev_xet_hash: Option<String>,
 }
 
-async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetFileInfo>> {
-    const CHUNK_SIZE: usize = 500;
-    const MAX_UPLOADS: usize = 8;
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Cap on files held by one flush wave, matching the old sequential chunk
+/// bound so parallel uploads cannot multiply open staging files/FDs.
+const MAX_UPLOAD_FILES: usize = 500;
+const MAX_UPLOADS: usize = 8;
+const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+// Split the file budget across the upload sessions so small files still
+// upload in parallel without exceeding MAX_UPLOAD_FILES in flight.
+const UPLOAD_CHUNK_SIZE: usize = MAX_UPLOAD_FILES / MAX_UPLOADS;
 
+async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetFileInfo>> {
     let mut results = Vec::with_capacity(items.len());
-    let mut chunks = items.chunks(CHUNK_SIZE).peekable();
+    let mut chunks = items.chunks(UPLOAD_CHUNK_SIZE).peekable();
     while chunks.peek().is_some() {
         let mut uploads = Vec::new();
         let mut bytes = 0u64;
+        let mut files = 0usize;
         while uploads.len() < MAX_UPLOADS
             && let Some(&chunk) = chunks.peek()
         {
             let size: u64 = chunk.iter().map(|item| item.size).sum();
-            // Always admit the first chunk, even when it exceeds the budget.
-            if !uploads.is_empty() && bytes.saturating_add(size) > MAX_BYTES {
+            // Always admit the first chunk, even when it exceeds a budget.
+            if !uploads.is_empty()
+                && (bytes.saturating_add(size) > MAX_UPLOAD_BYTES
+                    || files.saturating_add(chunk.len()) > MAX_UPLOAD_FILES)
+            {
                 break;
             }
             chunks.next();
             bytes += size;
+            files += chunk.len();
             uploads.push(async move {
                 let paths: Vec<_> = chunk.iter().map(|item| item.staging_path.as_path()).collect();
                 let files = upload_with_timeout(xet, &paths, size).await?;
@@ -682,7 +692,7 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data");
     std::fs::write(&path, b"x").unwrap();
-    let mut items: Vec<_> = (0..501)
+    let mut items: Vec<_> = (0..=MAX_UPLOAD_FILES as u64)
         .map(|ino| FlushItem {
             ino,
             full_path: ino.to_string(),
@@ -694,7 +704,13 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
         })
         .collect();
 
-    for (first_size, last_hash) in [(1, "mock_hash_1"), (64 * 1024 * 1024, "mock_hash_501")] {
+    let chunk = UPLOAD_CHUNK_SIZE as u64;
+    for (first_size, two_first, two_last) in [
+        // Chunk two fits next to chunk one, so it finishes while chunk one waits.
+        (1u64, 1u64, chunk),
+        // Chunk one alone exceeds the byte budget, so chunk two starts after it.
+        (MAX_UPLOAD_BYTES, chunk + 1, 2 * chunk),
+    ] {
         items[0].size = first_size;
         let xet = crate::test_mocks::MockXet::new();
         let gate = xet.install_upload_gate();
@@ -704,6 +720,11 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
         gate.release.notify_one();
         let files = upload.await.unwrap();
         assert_eq!(files.len(), items.len());
-        assert_eq!(files[500].hash(), last_hash);
+        // Chunk two's results stay at their input positions whether they finish
+        // before chunk one or after it.
+        let two_start = UPLOAD_CHUNK_SIZE;
+        let two_end = 2 * UPLOAD_CHUNK_SIZE - 1;
+        assert_eq!(files[two_start].hash(), format!("mock_hash_{two_first}"));
+        assert_eq!(files[two_end].hash(), format!("mock_hash_{two_last}"));
     }
 }

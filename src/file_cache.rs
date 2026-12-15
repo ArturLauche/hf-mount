@@ -175,8 +175,12 @@ impl FileCache {
 
     /// Reuse a completed fill without counting a new open. Keep the fd only
     /// for this read so eviction can reclaim the file while the handle lives.
-    pub(crate) fn open_populated(&self, hash: &str, size: u64) -> Option<fs::File> {
-        {
+    /// On a stale entry (file vanished or unreadable), the entry is forgotten.
+    pub(crate) async fn open_populated(&self, hash: &str, size: u64) -> Option<fs::File> {
+        if hash.is_empty() {
+            return None;
+        }
+        let path = {
             // Don't queue a range read behind a cache eviction.
             let state = self.state.try_read().ok()?;
             let item = state.items.get(hash)?;
@@ -184,8 +188,16 @@ impl FileCache {
                 return None;
             }
             item.last_access.store(self.next_tick(), Ordering::Relaxed);
+            self.item_path(hash)
+        };
+        match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                warn!("file_cache: open {hash} failed ({e}); forgetting entry");
+                self.forget(hash).await;
+                None
+            }
         }
-        fs::File::open(self.item_path(hash)).ok()
     }
 
     /// Open the cached file if present, bumping LRU. Returns `None` on miss.
@@ -601,6 +613,18 @@ mod tests {
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut (&*f), &mut buf).unwrap();
         assert_eq!(buf, b"v2");
+    }
+
+    #[tokio::test]
+    async fn open_populated_forgets_stale_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+        let hash = "deadbeef01";
+        populate_with(&cache, hash, b"data".to_vec()).await;
+        fs::remove_file(cache.item_path(hash)).unwrap();
+
+        assert!(cache.open_populated(hash, 4).await.is_none());
+        assert!(!cache.contains(hash).await);
     }
 
     #[tokio::test]

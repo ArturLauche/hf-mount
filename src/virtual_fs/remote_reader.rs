@@ -450,7 +450,7 @@ impl RemoteReader {
         }
         let end = (offset + size as u64).min(self.file_size);
         if let Some(cache) = &self.file_cache
-            && let Some(file) = cache.open_populated(self.file_info.hash(), self.file_size)
+            && let Some(file) = cache.open_populated(self.file_info.hash(), self.file_size).await
         {
             let mut buf = BytesMut::zeroed((end - offset) as usize);
             if super::read_at(&file, &mut buf, offset).is_ok_and(|n| n == buf.len()) {
@@ -607,7 +607,7 @@ impl RemoteReader {
             // Opening many shards can race each whole-file download with
             // 64 MiB of lookahead for a header. Keep the normal window for
             // a lone reader and as soon as a scan advances past block zero.
-            if last == 0 && self.file_cache.is_some() && self.budget.open.load(Ordering::Relaxed) > 1 {
+            if first == 0 && self.file_cache.is_some() && self.budget.open.load(Ordering::Relaxed) > 1 {
                 end = end.min(start + INITIAL_WINDOW);
             }
             self.extend_read_ahead(state, index, start, end, &mut runs);
@@ -1921,12 +1921,26 @@ mod tests {
             Duration::from_secs(5),
             false,
             lone.budget.clone(),
-            Some(cache),
+            Some(cache.clone()),
         );
         reader.read(0, 4096).await.unwrap();
         assert_eq!(reader.lock().streams[0].ahead_end, 1 + INITIAL_WINDOW);
         reader.read(BLOCK_SIZE, 4096).await.unwrap();
         assert_eq!(reader.lock().streams[0].ahead_end, reader.block_count());
+
+        // A first read spanning several blocks is still a header scan at the
+        // start of the file: clamp its read-ahead too.
+        let multi = RemoteReader::new(
+            "hash".into(),
+            content.len() as u64,
+            xet,
+            Duration::from_secs(5),
+            false,
+            lone.budget.clone(),
+            Some(cache),
+        );
+        multi.read(0, 2 * BLOCK_SIZE as u32).await.unwrap();
+        assert_eq!(multi.lock().streams[0].ahead_end, 2 + INITIAL_WINDOW);
     }
 
     /// A sequential scan requests read-ahead through the chunk cache: short
