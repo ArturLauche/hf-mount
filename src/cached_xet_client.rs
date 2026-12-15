@@ -21,6 +21,8 @@ type Result<T> = std::result::Result<T, ClientError>;
 
 /// Cache key: file hash + optional byte range (`None` = full-file plan).
 type ReconCacheKey = (MerkleHash, Option<FileRange>);
+/// Cached reconstruction plan and, for full-file plans, its cumulative term ends.
+type CachedPlan = (Arc<QueryReconstructionResponseV2>, Option<Arc<[u64]>>);
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 /// Presigned URLs returned by the CAS server expire after 1 hour.
@@ -265,21 +267,20 @@ impl CachedXetClient {
             let lookup = {
                 let mut state = self.cache.lock().expect("cache poisoned");
                 let cache = &mut state.entries;
-                let try_get = |cache: &mut HashMap<ReconCacheKey, CacheEntry>,
-                               key: ReconCacheKey|
-                 -> Option<(Arc<QueryReconstructionResponseV2>, Option<Arc<[u64]>>)> {
-                    match cache.get_mut(&key) {
-                        Some(entry) if entry.is_valid(self.ttl) => {
-                            entry.last_accessed = Instant::now();
-                            Some((entry.response.clone(), entry.term_ends.clone()))
+                let try_get =
+                    |cache: &mut HashMap<ReconCacheKey, CacheEntry>, key: ReconCacheKey| -> Option<CachedPlan> {
+                        match cache.get_mut(&key) {
+                            Some(entry) if entry.is_valid(self.ttl) => {
+                                entry.last_accessed = Instant::now();
+                                Some((entry.response.clone(), entry.term_ends.clone()))
+                            }
+                            Some(_) => {
+                                cache.remove(&key);
+                                None
+                            }
+                            None => None,
                         }
-                        Some(_) => {
-                            cache.remove(&key);
-                            None
-                        }
-                        None => None,
-                    }
-                };
+                    };
 
                 if let Some((resp, _)) = try_get(cache, key) {
                     Lookup::ExactHit(resp)
