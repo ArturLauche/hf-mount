@@ -5248,6 +5248,361 @@ fn flush_rename_already_moving_subtree_waits_before_snapshot() {
     }
 }
 
+async fn stage_rename_cleanup(vfs: &VirtualFs, xet: &MockXet, first_upload: bool) -> (u64, u64) {
+    let (ino, fh) = if first_upload {
+        let (file, fh) = vfs.create(ROOT_INODE, "old", 0o644, 0, 0, None).await.unwrap();
+        vfs.write(file.ino, fh, 0, b"before").unwrap();
+        let gate = xet.install_upload_gate();
+        vfs.fsync(file.ino, fh, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        // Keep this generation dirty while the first upload lands.
+        vfs.write(file.ino, fh, 0, b"edited").unwrap();
+        gate.release.notify_one();
+        (file.ino, fh)
+    } else {
+        let ino = vfs.lookup(ROOT_INODE, "old").await.unwrap().ino;
+        let fh = vfs.open(ino, true, true, None).await.unwrap();
+        vfs.write(ino, fh, 0, b"edited").unwrap();
+        (ino, fh)
+    };
+    vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false).await.unwrap();
+    assert!(vfs.is_dirty(ino));
+    (ino, fh)
+}
+
+async fn stage_path_replacement(vfs: &VirtualFs) -> (u64, u64) {
+    let (file, fh) = vfs.create(ROOT_INODE, "old", 0o644, 0, 0, None).await.unwrap();
+    vfs.write(file.ino, fh, 0, b"replacement").unwrap();
+    (file.ino, fh)
+}
+
+fn check_flush_cleanup_reused_path(first_upload: bool, same_batch: bool) {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    if !first_upload {
+        hub.add_file("old", 6, Some("original"), None);
+        xet.add_file("original", b"before");
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let opts = TestOpts {
+        advanced_writes: true,
+        ..Default::default()
+    };
+    let vfs = make_test_vfs(hub.clone(), xet.clone(), opts, &rt);
+    rt.block_on(async {
+        let (moved, moved_fh) = stage_rename_cleanup(&vfs, &xet, first_upload).await;
+        let (replacement, fh) = stage_path_replacement(&vfs).await;
+        hub.take_batch_log();
+        vfs.release(fh).await.unwrap();
+        if !same_batch {
+            assert!(eventually(|| !vfs.is_dirty(replacement)).await);
+            assert_remote_bytes(&hub, &xet, "old", b"replacement").await;
+            assert!(vfs.is_dirty(moved));
+        }
+        vfs.release(moved_fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(replacement) && !vfs.is_dirty(moved)).await);
+        assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+        let batches = hub.take_batch_log();
+        assert_eq!(batches.len(), if same_batch { 1 } else { 2 }, "{batches:?}");
+        assert_remote_bytes(&hub, &xet, "new", b"edited").await;
+        assert_remote_bytes(&hub, &xet, "old", b"replacement").await;
+    });
+}
+
+#[test]
+fn flush_cleanup_preserves_reused_path_after_first_upload() {
+    check_flush_cleanup_reused_path(true, false);
+}
+
+#[test]
+fn flush_cleanup_preserves_reused_path_after_existing_upload() {
+    check_flush_cleanup_reused_path(false, false);
+}
+
+#[test]
+fn flush_cleanup_preserves_path_reused_in_same_batch() {
+    check_flush_cleanup_reused_path(false, true);
+}
+
+#[test]
+fn flush_cleanup_rename_back_preserves_final_path() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("old", 6, Some("original"), None);
+    xet.add_file("original", b"before");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (ino, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+        vfs.rename(ROOT_INODE, "new", ROOT_INODE, "old", false).await.unwrap();
+        vfs.release(fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(ino)).await);
+        assert!(hub.head_file("new").await.unwrap().is_none());
+        assert_remote_bytes(&hub, &xet, "old", b"edited").await;
+    });
+    vfs.shutdown();
+}
+
+#[test]
+fn flush_cleanup_after_ack_is_retired_even_with_newer_data() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("old", 6, Some("original"), None);
+    xet.add_file("original", b"before");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    let ino = rt.block_on(async {
+        let (ino, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+        let ack = Arc::new(tokio::sync::Barrier::new(2));
+        hub.set_batch_barrier(ack.clone());
+        vfs.fsync(ino, fh, None).await.unwrap();
+        assert!(eventually(|| Arc::strong_count(&ack) == 3).await);
+        hub.set_batch_barrier(Arc::new(tokio::sync::Barrier::new(1)));
+        vfs.write(ino, fh, 0, b"latest").unwrap();
+        ack.wait().await;
+        assert!(eventually(|| !vfs.inode_table.read().unwrap().flushing.contains(&ino)).await);
+        assert!(vfs.is_dirty(ino));
+        assert_remote_bytes(&hub, &xet, "new", b"edited").await;
+        assert!(hub.head_file("old").await.unwrap().is_none());
+        let cleanups = vfs
+            .inode_table
+            .read()
+            .unwrap()
+            .get(ino)
+            .unwrap()
+            .pending_deletes
+            .clone();
+        assert!(
+            cleanups.is_empty(),
+            "acknowledged cleanup must not survive: {cleanups:?}"
+        );
+        let (replacement, replacement_fh) = stage_path_replacement(&vfs).await;
+        vfs.release(replacement_fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(replacement)).await);
+        vfs.release(fh).await.unwrap();
+        ino
+    });
+    vfs.shutdown();
+    assert!(!vfs.is_dirty(ino));
+    rt.block_on(async {
+        assert_remote_bytes(&hub, &xet, "new", b"latest").await;
+        assert_remote_bytes(&hub, &xet, "old", b"replacement").await;
+    });
+}
+
+#[test]
+fn flush_cleanup_blocks_only_colliding_hub_publications() {
+    for link in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        hub.reflect_commits(xet.clone());
+        for (path, hash, data) in [("old", "original", b"before"), ("seed", "seed", b"stable")] {
+            hub.add_file(path, 6, Some(hash), None);
+            xet.add_file(hash, data);
+        }
+        let (rt, vfs) = vfs_advanced(&hub, &xet);
+        rt.block_on(async {
+            let seed = vfs.lookup(ROOT_INODE, "seed").await.unwrap().ino;
+            let (moved, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+            let ack = Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(ack.clone());
+            vfs.release(fh).await.unwrap();
+            assert!(eventually(|| Arc::strong_count(&ack) == 3).await);
+            hub.set_batch_barrier(Arc::new(tokio::sync::Barrier::new(1)));
+            let publisher = async {
+                if link {
+                    vfs.link(seed, ROOT_INODE, "old").await.map(|_| ())
+                } else {
+                    vfs.rename(ROOT_INODE, "seed", ROOT_INODE, "old", false).await
+                }
+            };
+            let (result, ()) = tokio::join!(biased; tokio::time::timeout(Duration::from_secs(5), publisher),
+            async {
+                tokio::time::timeout(Duration::from_secs(3), vfs.link(seed, ROOT_INODE, "spare"))
+                    .await.unwrap().unwrap();
+                ack.wait().await;
+            });
+            result.unwrap().unwrap();
+            assert!(eventually(|| !vfs.is_dirty(moved)).await);
+            assert_remote_bytes(&hub, &xet, "new", b"edited").await;
+            assert_remote_bytes(&hub, &xet, "old", b"stable").await;
+            assert_remote_bytes(&hub, &xet, "spare", b"stable").await;
+        });
+        vfs.shutdown();
+    }
+}
+
+#[test]
+fn flush_cleanup_reuse_does_not_skip_unchanged_content_at_new_location() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("old", 6, Some("mock_hash_75"), None);
+    xet.add_file("mock_hash_75", b"before");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let ino = vfs.lookup(ROOT_INODE, "old").await.unwrap().ino;
+        let fh = vfs.open(ino, true, false, None).await.unwrap();
+        vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false).await.unwrap();
+        let (replacement, replacement_fh) = stage_path_replacement(&vfs).await;
+        vfs.release(replacement_fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(replacement)).await);
+        // Same contents as the original at old, but the moved inode has
+        // never published these bytes at new.
+        xet.next_hash.store(75, Ordering::SeqCst);
+        vfs.release(fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(ino)).await);
+        assert_remote_bytes(&hub, &xet, "new", b"before").await;
+        assert_remote_bytes(&hub, &xet, "old", b"replacement").await;
+    });
+    vfs.shutdown();
+}
+
+#[test]
+fn flush_cleanup_waits_for_earlier_publisher_or_its_cancellation() {
+    for cancel in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        hub.reflect_commits(xet.clone());
+        for (path, hash, data) in [("old", "original", b"before"), ("seed", "seed", b"stable")] {
+            hub.add_file(path, 6, Some(hash), None);
+            xet.add_file(hash, data);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let opts = TestOpts {
+            advanced_writes: true,
+            ..Default::default()
+        };
+        let vfs = make_test_vfs(hub.clone(), xet.clone(), opts, &rt);
+        rt.block_on(async {
+            let seed = vfs.lookup(ROOT_INODE, "seed").await.unwrap().ino;
+            let (moved, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+            let ack = Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(ack.clone());
+            let mut publish = Box::pin(vfs.link(seed, ROOT_INODE, "old"));
+            assert!(futures::poll!(publish.as_mut()).is_pending());
+            hub.set_batch_barrier(Arc::new(tokio::sync::Barrier::new(1)));
+            vfs.release(fh).await.unwrap();
+            // The flush debounce expires while the earlier link owns old.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(vfs.is_dirty(moved));
+            if cancel {
+                drop(publish);
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), ack.wait()).await.unwrap();
+                publish.await.unwrap();
+            }
+            assert!(eventually(|| !vfs.is_dirty(moved)).await);
+            assert_remote_bytes(&hub, &xet, "new", b"edited").await;
+            if cancel {
+                assert!(hub.head_file("old").await.unwrap().is_none());
+            } else {
+                assert_remote_bytes(&hub, &xet, "old", b"stable").await;
+            }
+        });
+    }
+}
+
+#[test]
+fn flush_cleanup_preserves_reused_directory_descendant() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    for (path, hash, data) in [
+        ("old/sub/note", "original", b"before"),
+        ("seed/sub/note", "seed", b"stable"),
+        ("oldish/sub/note", "other", b"unseen"),
+    ] {
+        hub.add_file(path, 6, Some(hash), None);
+        xet.add_file(hash, data);
+    }
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let root = vfs.lookup(ROOT_INODE, "old").await.unwrap().ino;
+        let sub = vfs.lookup(root, "sub").await.unwrap().ino;
+        let ino = vfs.lookup(sub, "note").await.unwrap().ino;
+        let fh = vfs.open(ino, true, true, None).await.unwrap();
+        vfs.write(ino, fh, 0, b"edited").unwrap();
+        vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false).await.unwrap();
+        vfs.rename(ROOT_INODE, "seed", ROOT_INODE, "old", false).await.unwrap();
+        vfs.release(fh).await.unwrap();
+        assert!(eventually(|| !vfs.is_dirty(ino)).await);
+        assert_remote_bytes(&hub, &xet, "new/sub/note", b"edited").await;
+        assert_remote_bytes(&hub, &xet, "old/sub/note", b"stable").await;
+        assert_remote_bytes(&hub, &xet, "oldish/sub/note", b"unseen").await;
+        assert!(hub.head_file("seed/sub/note").await.unwrap().is_none());
+    });
+    vfs.shutdown();
+}
+
+#[test]
+fn flush_cleanup_does_not_lose_unlinked_or_replaced_inodes_old_paths() {
+    for replace in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        hub.reflect_commits(xet.clone());
+        for (path, hash, data) in [("old", "original", b"before"), ("seed", "seed", b"stable")] {
+            hub.add_file(path, 6, Some(hash), None);
+            xet.add_file(hash, data);
+        }
+        let (rt, vfs) = vfs_advanced(&hub, &xet);
+        rt.block_on(async {
+            let (_, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+            if replace {
+                vfs.rename(ROOT_INODE, "seed", ROOT_INODE, "new", false).await.unwrap();
+            } else {
+                vfs.unlink(ROOT_INODE, "new").await.unwrap();
+            }
+            vfs.release(fh).await.unwrap();
+        });
+        vfs.shutdown();
+        assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+        rt.block_on(async {
+            assert!(hub.head_file("old").await.unwrap().is_none());
+            if replace {
+                assert_remote_bytes(&hub, &xet, "new", b"stable").await;
+            } else {
+                assert!(hub.head_file("new").await.unwrap().is_none());
+            }
+        });
+    }
+}
+
+#[test]
+fn flush_cleanup_is_retryable_after_rejected_batch() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("old", 6, Some("original"), None);
+    xet.add_file("original", b"before");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (moved, fh) = stage_rename_cleanup(&vfs, &xet, false).await;
+        hub.fail_next_batch(1);
+        vfs.release(fh).await.unwrap();
+        assert!(eventually(|| vfs.take_flush_error(moved).is_some()).await);
+        assert!(vfs.is_dirty(moved));
+        assert_remote_bytes(&hub, &xet, "old", b"before").await;
+        assert!(hub.head_file("new").await.unwrap().is_none());
+        assert_eq!(vfs.requeue_dirty(), 1);
+        assert!(eventually(|| !vfs.is_dirty(moved)).await);
+        assert!(hub.head_file("old").await.unwrap().is_none());
+        assert_remote_bytes(&hub, &xet, "new", b"edited").await;
+    });
+    vfs.shutdown();
+}
+
 /// Regression test for the flush ↔ unlink race that produced
 /// "No such file or directory" / "failed to fill whole buffer" errors in
 /// xfstests CI.

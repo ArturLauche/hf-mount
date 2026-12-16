@@ -25,6 +25,17 @@ pub enum InodeKind {
     Symlink,
 }
 
+/// What an advanced writer knows is published at its *current* path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RemoteFile {
+    #[default]
+    Absent,
+    /// The published hash is the inode's `xet_hash`.
+    MatchesHash,
+    /// A successful stale-generation commit or a replaced destination.
+    Present,
+}
+
 /// A directory child entry: stores the name on the parent→child edge.
 /// `name` is an `Arc<str>` so it can be shared with the corresponding
 /// `InodeEntry.name` — only one heap allocation per inode/parent edge.
@@ -113,6 +124,7 @@ pub struct InodeEntry {
     pub nlink: u32,
     pub symlink_target: Option<String>,
     pub xet_hash: Option<String>,
+    pub(super) remote_file: RemoteFile,
     /// True when the on-disk staging file is known to match the remote at
     /// `xet_hash`. Set by a successful commit, or by a download whose pre/post
     /// `xet_hash` matched (so we didn't race with `poll_remote_changes`).
@@ -239,10 +251,8 @@ impl InodeEntry {
         self.children_loaded_at.is_some()
     }
 
-    /// A first Hub commit can succeed while a new write keeps the file
-    /// dirty. Its hash cannot replace local metadata, but the path exists.
     pub(super) fn has_remote_file(&self) -> bool {
-        self.xet_hash.is_some() || (self.is_dirty() && self.recent_commits.is_some())
+        self.remote_file != RemoteFile::Absent
     }
 
     /// Mark the inode as dirty, incrementing the generation counter.
@@ -304,6 +314,10 @@ impl InodeEntry {
             self.staging_is_current = true;
             self.size = size;
             self.pending_deletes.clear();
+            self.remote_file = RemoteFile::MatchesHash;
+        } else {
+            // The namespace write landed even though the bytes changed again.
+            self.remote_file = RemoteFile::Present;
         }
         let now = SystemTime::now();
         self.mtime = now;
@@ -332,15 +346,19 @@ pub struct InodeTable {
     /// is on (`soft_limit > 0`) or via `enable_touch_tracking()` (staging GC
     /// needs an LRU order over staging files even with the evictor disabled).
     touch_enabled: AtomicBool,
-    /// Renames in flight, as (old path, new path). A rename commits on the
-    /// Hub before it moves the entries locally: remote reports that arrive in
-    /// between (live-follow, poll, HEAD, a re-list) see the Hub's new state
-    /// while the table holds the old one, so they must leave both paths
-    /// alone until the local move (`is_held_locally`, `in_rename`).
-    renames: Vec<(String, String)>,
-    /// The single flush worker owns these names until the Hub answers.
+    /// Synchronous namespace mutations in flight (rename, or link's add).
+    /// Remote reports cannot update their names until the local move.
+    namespace_writes: Vec<(Option<String>, String)>,
+    /// The single flush worker owns these inodes through Hub acknowledgement.
     pub(super) flushing: HashSet<u64>,
+    /// Exact old names being deleted by the worker, reserved only for the RPC.
+    pub(super) flushing_deletes: HashSet<String>,
     pub(super) names_changed: Arc<tokio::sync::Notify>,
+    /// Reverse index of the deferred old names in an inode's pending_deletes.
+    /// A successful publication at an old name consumes its cleanup intent.
+    rename_deletes: HashMap<String, u64>,
+    /// Former names whose destination was unlinked or replaced before upload.
+    pub(super) abandoned_rename_deletes: HashSet<String>,
     /// A mutable-ref listing installed since a pinned poll needs another
     /// reconcile even if the next probe returns the same commit.
     pub(super) listing_generation: u64,
@@ -364,9 +382,12 @@ impl InodeTable {
             next_inode: AtomicU64::new(2),
             touch_counter: AtomicU64::new(0),
             touch_enabled: AtomicBool::new(track_touches),
-            renames: Vec::new(),
+            namespace_writes: Vec::new(),
             flushing: HashSet::new(),
+            flushing_deletes: HashSet::new(),
             names_changed: Arc::default(),
+            rename_deletes: HashMap::new(),
+            abandoned_rename_deletes: HashSet::new(),
             listing_generation: 0,
         };
 
@@ -388,6 +409,7 @@ impl InodeTable {
             nlink: 2,
             symlink_target: None,
             xet_hash: None,
+            remote_file: RemoteFile::Absent,
             staging_is_current: false,
             etag: None,
             dirty_generation: 0,
@@ -731,6 +753,11 @@ impl InodeTable {
             ctime: now,
             nlink,
             symlink_target: None,
+            remote_file: if xet_hash.is_some() {
+                RemoteFile::MatchesHash
+            } else {
+                RemoteFile::Absent
+            },
             xet_hash,
             staging_is_current: false,
             etag: None,
@@ -827,6 +854,11 @@ impl InodeTable {
             return false;
         }
         if let Some(entry) = self.inodes.get_mut(&ino) {
+            entry.remote_file = if new_hash.is_some() {
+                RemoteFile::MatchesHash
+            } else {
+                RemoteFile::Absent
+            };
             entry.xet_hash = new_hash;
             entry.etag = new_etag;
             entry.size = new_size;
@@ -841,27 +873,45 @@ impl InodeTable {
         }
     }
 
-    pub fn add_rename(&mut self, old_path: String, new_path: String) {
-        self.renames.push((old_path, new_path));
+    pub(super) fn add_namespace_write(&mut self, old: Option<String>, new: String) {
+        self.namespace_writes.push((old, new));
     }
 
-    pub fn remove_rename(&mut self, old_path: &str, new_path: &str) {
-        if let Some(pos) = self.renames.iter().position(|(o, n)| o == old_path && n == new_path) {
-            self.renames.swap_remove(pos);
+    pub(super) fn end_namespace_write(&mut self, old: Option<&str>, new: &str) {
+        if let Some(pos) = self
+            .namespace_writes
+            .iter()
+            .position(|(o, n)| o.as_deref() == old && n == new)
+        {
+            self.namespace_writes.swap_remove(pos);
             self.names_changed.notify_waiters();
         }
     }
 
-    pub(super) fn overlaps_rename(&self, batch: &HashSet<u64>) -> bool {
-        !self.renames.is_empty()
+    pub(super) fn overlaps_namespace_write(&self, batch: &HashSet<u64>) -> bool {
+        !self.namespace_writes.is_empty()
             && batch
                 .iter()
-                .any(|&ino| self.get(ino).is_some_and(|e| self.in_rename(&e.full_path)))
+                .any(|&ino| self.get(ino).is_some_and(|e| self.in_namespace_write(&e.full_path)))
     }
 
-    /// A file rename (including replacement) only checks its own inode.
-    /// For directories inspect the batch, not the whole subtree.
-    pub(super) fn in_flush(&self, parent: u64, name: &str) -> bool {
+    /// Check existing source/destination inodes and exact delete reservations.
+    /// Directory moves also cover old paths whose inodes have already moved out.
+    pub(super) fn in_flush(&self, parent: u64, name: &str, subtree: bool) -> bool {
+        if !self.flushing_deletes.is_empty()
+            && let Some(parent) = self.get(parent)
+        {
+            let path = child_path(&parent.full_path, name);
+            if self.flushing_deletes.contains(path.as_str())
+                || (subtree
+                    && self
+                        .flushing_deletes
+                        .iter()
+                        .any(|old| crate::hub_api::strict_descendant_rel(old, &path).is_some()))
+            {
+                return true;
+            }
+        }
         if self.flushing.is_empty() {
             return false;
         }
@@ -877,16 +927,62 @@ impl InodeTable {
                 }))
     }
 
-    /// Whether `path` is, or is under, the old or new path of a rename in flight.
-    pub fn in_rename(&self, path: &str) -> bool {
+    /// Whether a synchronous publisher holds this file or one of its parent paths.
+    pub(super) fn in_namespace_write(&self, path: &str) -> bool {
         let covers = |p: &str| path == p || crate::hub_api::strict_descendant_rel(path, p).is_some();
-        self.renames.iter().any(|(old, new)| covers(old) || covers(new))
+        self.namespace_writes
+            .iter()
+            .any(|(old, new)| old.as_deref().is_some_and(covers) || covers(new))
+    }
+
+    pub(super) fn defer_rename_delete(&mut self, ino: u64, path: String) {
+        self.retire_rename_delete(&path);
+        self.rename_deletes.insert(path.clone(), ino);
+        self.get_mut(ino)
+            .expect("deferred delete owner")
+            .pending_deletes
+            .push(path);
+    }
+
+    pub(super) fn retire_rename_delete(&mut self, path: &str) {
+        self.abandoned_rename_deletes.remove(path);
+        if let Some(ino) = self.rename_deletes.remove(path)
+            && let Some(entry) = self.get_mut(ino)
+        {
+            entry.pending_deletes.retain(|p| p != path);
+        }
+    }
+
+    pub(super) fn retire_rename_deletes(&mut self, ops: &[crate::hub_api::BatchOp]) {
+        if self.rename_deletes.is_empty() && self.abandoned_rename_deletes.is_empty() {
+            return;
+        }
+        for op in ops {
+            let path = match op {
+                crate::hub_api::BatchOp::AddFile { path, .. } | crate::hub_api::BatchOp::DeleteFile { path } => path,
+            };
+            self.retire_rename_delete(path);
+        }
+    }
+
+    pub(super) fn abandon_rename_deletes(&mut self, ino: u64) -> bool {
+        let Some(entry) = self.get_mut(ino) else { return false };
+        let paths = std::mem::take(&mut entry.pending_deletes);
+        let mut changed = false;
+        for path in paths {
+            if self.rename_deletes.get(&path) == Some(&ino) {
+                self.rename_deletes.remove(&path);
+                self.abandoned_rename_deletes.insert(path);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Whether remote state must leave `entry` alone: it holds local writes
     /// not flushed yet, or a rename in flight moves it.
     pub fn is_held_locally(&self, entry: &InodeEntry) -> bool {
-        entry.is_dirty() || self.in_rename(&entry.full_path)
+        entry.is_dirty() || self.in_namespace_write(&entry.full_path)
     }
 
     /// Whether a remote report of `ino` with `hash` may change it.
@@ -1035,6 +1131,7 @@ impl InodeTable {
         };
         if let Some(hash) = hash {
             entry.xet_hash = Some(hash);
+            entry.remote_file = RemoteFile::MatchesHash;
         }
         if let Some(size) = size {
             entry.size = size;

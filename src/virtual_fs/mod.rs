@@ -21,7 +21,7 @@ mod remote_reader;
 mod revalidate;
 mod staging;
 use crate::xet::{StagingDir, StreamingWriterOps, XetOps};
-use inode::{InodeEntry, InodeKind, InodeTable};
+use inode::{InodeEntry, InodeKind, InodeTable, RemoteFile};
 use namespace::{MountedOverlay, OverlaySnapshot};
 use remote_reader::{ReadAheadBudget, RemoteReader};
 use revalidate::FileRevalidation;
@@ -682,7 +682,13 @@ impl VirtualFs {
             }
             // Flush all dirty files + queued deletes.
             if let Some(fm) = &self.flush_manager {
-                let dirty = self.inode_table.read().expect("inodes poisoned").dirty_inos();
+                let (dirty, abandoned_deletes) = {
+                    let table = self.inode_table.read().expect("inodes poisoned");
+                    (table.dirty_inos(), !table.abandoned_rename_deletes.is_empty())
+                };
+                if abandoned_deletes {
+                    fm.wake_deletes();
+                }
                 fm.shutdown(dirty, &self.runtime, self.flush_shutdown_timeout);
             } else if !self.read_only {
                 self.drain_streaming_writes();
@@ -863,7 +869,7 @@ impl VirtualFs {
 
         for entry in entries {
             // A rename in flight committed this path: its local move inserts it.
-            if inodes.in_rename(&entry.path) {
+            if inodes.in_namespace_write(&entry.path) {
                 skipped_rename = true;
                 continue;
             }
@@ -1597,9 +1603,13 @@ impl VirtualFs {
         let Some(fm) = &self.flush_manager else {
             return PendingUploads::default();
         };
+        let (dirty_files, abandoned_deletes) = {
+            let table = self.inode_table.read().expect("inodes poisoned");
+            (table.dirty_file_count(), table.abandoned_rename_deletes.len())
+        };
         PendingUploads {
-            dirty_files: self.inode_table.read().expect("inodes poisoned").dirty_file_count(),
-            pending_deletes: fm.pending_delete_count(),
+            dirty_files,
+            pending_deletes: fm.pending_delete_count() + abandoned_deletes,
             failed_files: fm.error_count(),
         }
     }
@@ -1643,11 +1653,14 @@ impl VirtualFs {
     /// changes were queued.
     pub fn requeue_dirty(&self) -> usize {
         let Some(fm) = &self.flush_manager else { return 0 };
-        let dirty = self.inode_table.read().expect("inodes poisoned").dirty_inos();
+        let (dirty, abandoned_deletes) = {
+            let table = self.inode_table.read().expect("inodes poisoned");
+            (table.dirty_inos(), table.abandoned_rename_deletes.len())
+        };
         for ino in &dirty {
             fm.enqueue(*ino);
         }
-        let deletes = fm.pending_delete_count();
+        let deletes = fm.pending_delete_count() + abandoned_deletes;
         if deletes > 0 {
             fm.wake_deletes();
         }
@@ -1657,10 +1670,19 @@ impl VirtualFs {
     /// Remote paths whose deletion was queued but not committed to the Hub
     /// (e.g. after [`shutdown`](Self::shutdown) gave up on a failing Hub).
     pub fn unfinished_deletes(&self) -> Vec<String> {
-        self.flush_manager
-            .as_ref()
-            .map(|fm| fm.pending_delete_paths())
-            .unwrap_or_default()
+        let Some(fm) = &self.flush_manager else {
+            return Vec::new();
+        };
+        let mut paths = fm.pending_delete_paths();
+        paths.extend(
+            self.inode_table
+                .read()
+                .expect("inodes poisoned")
+                .abandoned_rename_deletes
+                .iter()
+                .cloned(),
+        );
+        paths
     }
 
     /// Keep the staging directory on disk when this filesystem is dropped,
@@ -3041,19 +3063,29 @@ impl VirtualFs {
         // exist remotely but were never looked up (also validates newparent).
         self.ensure_children_loaded(newparent).await?;
 
-        // Phase 1b: validate the destination under a read lock.
-        let new_full_path = {
-            let inodes = self.inode_table.read().expect("inodes poisoned");
-            let parent_entry = match inodes.get(newparent) {
-                Some(e) if e.kind == InodeKind::Directory => e,
-                Some(_) => return Err(libc::ENOTDIR),
-                None => return Err(libc::ENOENT),
+        // A server-side copy can reuse a former name while a flush is
+        // deleting it. Reserve the destination atomically with validation.
+        let (new_full_path, _publishing) = loop {
+            let wait = {
+                let mut inodes = self.inode_table.write().expect("inodes poisoned");
+                let parent = inodes.get(newparent).ok_or(libc::ENOENT)?;
+                if parent.kind != InodeKind::Directory {
+                    return Err(libc::ENOTDIR);
+                }
+                let path = inode::child_path(&parent.full_path, newname);
+                if inodes.lookup_child(newparent, newname).is_some() {
+                    return Err(libc::EEXIST);
+                }
+                if !inodes.flushing_deletes.contains(path.as_str()) {
+                    let mark = self
+                        .flush_manager
+                        .as_ref()
+                        .map(|_| NamespaceWrite::begin(&self.inode_table, &mut inodes, None, path.clone()));
+                    break (path, mark);
+                }
+                inodes.names_changed.clone().notified_owned()
             };
-            let new_full_path = inode::child_path(&parent_entry.full_path, newname);
-            if inodes.lookup_child(newparent, newname).is_some() {
-                return Err(libc::EEXIST);
-            }
-            new_full_path
+            wait.await;
         };
 
         let source = match dirty_channel {
@@ -3087,8 +3119,10 @@ impl VirtualFs {
             fm.cancel_delete(&new_full_path);
         }
 
-        // Phase 3: insert the alias into the inode table under the write lock.
+        // Phase 3: publish the inode and retire any deferred delete now
+        // satisfied by this acknowledged replacement.
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
+        inodes.retire_rename_delete(&new_full_path);
         if inodes.get(newparent).is_none() {
             return Err(libc::ENOENT);
         }
@@ -3191,7 +3225,12 @@ impl VirtualFs {
             }
             // Remote delete only when last link is removed and file exists on the hub.
             // Skipped in overlay mode (writes never propagate to remote).
-            let needs_remote = !self.overlay() && entry.has_remote_file() && entry.nlink <= 1;
+            let remote_present = if self.flush_manager.is_some() {
+                entry.has_remote_file()
+            } else {
+                entry.xet_hash.is_some()
+            };
+            let needs_remote = !self.overlay() && remote_present && entry.nlink <= 1;
             break (
                 entry.inode,
                 entry.full_path.to_string(),
@@ -3258,6 +3297,12 @@ impl VirtualFs {
                     })?;
                 }
                 let last_link = inodes.unlink_one(parent, &name).is_some_and(|(last, _)| last);
+                if last_link
+                    && let Some(fm) = &vfs.flush_manager
+                    && inodes.abandon_rename_deletes(ino)
+                {
+                    fm.wake_deletes();
+                }
                 inodes.touch_parent(parent, SystemTime::now());
                 // Open descriptors keep their orphan until release().
                 let removed = last_link && !inodes.has_open_handles(ino) && inodes.remove_orphan(ino);
@@ -3498,21 +3543,33 @@ impl VirtualFs {
         // Phase 1: validate and reserve both names atomically with the
         // flush snapshot. Re-read state after every wait: the Hub may have
         // committed a first upload or rejected it, or a name changed owners.
-        let info = loop {
+        let (info, renaming) = loop {
             let wait = {
                 let mut inodes = self.inode_table.write().expect("inodes poisoned");
-                if !inodes.in_flush(parent, name) && !inodes.in_flush(newparent, newname) {
-                    break Self::rename_validate(&mut inodes, parent, name, newparent, newname, no_replace)?;
+                let subtree = inodes
+                    .lookup_child(parent, name)
+                    .is_some_and(|src| src.kind == InodeKind::Directory);
+                if !inodes.in_flush(parent, name, subtree) && !inodes.in_flush(newparent, newname, subtree) {
+                    let info = Self::rename_validate(
+                        &inodes,
+                        parent,
+                        name,
+                        newparent,
+                        newname,
+                        no_replace,
+                        self.flush_manager.is_some(),
+                    )?;
+                    let mark = NamespaceWrite::begin(
+                        &self.inode_table,
+                        &mut inodes,
+                        Some(info.old_path.clone()),
+                        info.new_full_path.clone(),
+                    );
+                    break (info, mark);
                 }
                 inodes.names_changed.clone().notified_owned()
             };
             wait.await;
-        };
-        // Held until the entries are moved locally: see `InodeTable::renames`.
-        let renaming = RenameMark {
-            inode_table: self.inode_table.clone(),
-            old_path: info.old_path.clone(),
-            new_path: info.new_full_path.clone(),
         };
 
         // POSIX: rename(a, b) where a and b are hard links to the same inode is a no-op.
@@ -3574,14 +3631,15 @@ impl VirtualFs {
         }
     }
 
-    /// Phase 1: validate rename and register it as in flight, return all info needed for phases 2+3.
+    /// Phase 1: validate rename and collect everything needed for phases 2+3.
     fn rename_validate(
-        inodes: &mut InodeTable,
+        inodes: &InodeTable,
         parent: u64,
         name: &str,
         newparent: u64,
         newname: &str,
         no_replace: bool,
+        defer_dirty: bool,
     ) -> VirtualFsResult<RenameInfo> {
         let src = inodes.lookup_child(parent, name).ok_or(libc::ENOENT)?;
 
@@ -3618,7 +3676,9 @@ impl VirtualFs {
             }
         }
 
-        // For directories, collect all descendant clean files for remote rename
+        // Clean descendants move synchronously; dirty published descendants
+        // keep their old copy until the later upload commits the new name.
+        let mut dirty_descendants = Vec::new();
         let descendant_files = if src.kind == InodeKind::Directory {
             let mut files = Vec::new();
             let mut stack = vec![src.inode];
@@ -3646,6 +3706,9 @@ impl VirtualFs {
                                         child.xet_hash.clone().expect("checked is_some above"),
                                     ));
                                 }
+                                InodeKind::File if defer_dirty && child.is_dirty() && child.has_remote_file() => {
+                                    dirty_descendants.push((child.inode, child.full_path.clone()));
+                                }
                                 InodeKind::Directory => stack.push(child_ref.ino),
                                 _ => {}
                             }
@@ -3666,8 +3729,8 @@ impl VirtualFs {
             is_dirty: src.is_dirty(),
             new_full_path,
             descendant_files,
+            dirty_descendants,
         };
-        inodes.add_rename(info.old_path.clone(), info.new_full_path.clone());
         Ok(info)
     }
 
@@ -3728,6 +3791,12 @@ impl VirtualFs {
             error!("Failed to rename {} -> {}: {}", info.old_path, info.new_full_path, e);
             return Err(e.to_errno());
         }
+        if self.flush_manager.is_some() {
+            self.inode_table
+                .write()
+                .expect("inodes poisoned")
+                .retire_rename_deletes(&ops);
+        }
         debug!("rename_remote: success");
         Ok(true)
     }
@@ -3785,7 +3854,7 @@ impl VirtualFs {
                 }
                 _ => {}
             }
-            Some((existing.inode, existing.kind))
+            Some((existing.inode, existing.kind, existing.has_remote_file()))
         } else {
             None
         };
@@ -3809,49 +3878,47 @@ impl VirtualFs {
             })?;
         }
         let mut replaced_staging_ino: Option<u64> = None;
-        if let Some((existing_ino, existing_kind)) = replace_target {
+        if let Some((existing_ino, existing_kind, _)) = replace_target {
             if existing_kind == InodeKind::Directory {
                 // Directories can't be hard-linked, so remove() is correct
                 // (remove() adjusts parent nlink for directories)
                 inodes.remove(existing_ino);
             } else {
-                inodes.unlink_one(newparent, newname);
+                let last_link = inodes.unlink_one(newparent, newname).is_some_and(|(last, _)| last);
+                if last_link
+                    && let Some(fm) = &self.flush_manager
+                    && inodes.abandon_rename_deletes(existing_ino)
+                {
+                    fm.wake_deletes();
+                }
                 if !inodes.has_open_handles(existing_ino) && inodes.remove_orphan(existing_ino) {
                     replaced_staging_ino = Some(existing_ino);
                 }
             }
         }
 
-        // Dirty file with a remote presence: record old path for deletion at flush time.
-        if info.is_dirty
-            && info.kind == InodeKind::File
-            && let Some(entry) = inodes.get_mut(info.ino)
-            && entry.has_remote_file()
-        {
-            entry.pending_deletes.push(info.old_path.clone());
+        if self.flush_manager.is_some() && info.is_dirty && info.kind == InodeKind::File {
+            if inodes.get(info.ino).is_some_and(InodeEntry::has_remote_file) {
+                inodes.defer_rename_delete(info.ino, info.old_path.clone());
+            }
+            if let Some(entry) = inodes.get_mut(info.ino) {
+                entry.remote_file = if replace_target.is_some_and(|(_, _, remote)| remote) {
+                    RemoteFile::Present
+                } else {
+                    RemoteFile::Absent
+                };
+            }
         }
 
-        // Dirty descendants of a renamed directory: record their old remote paths
-        // for deletion at flush time (clean descendants are handled in rename_remote).
-        if info.kind == InodeKind::Directory {
-            let mut stack = vec![info.ino];
-            while let Some(dir_ino) = stack.pop() {
-                let children: Vec<inode::DirChild> =
-                    inodes.get(dir_ino).map(|e| e.children.clone()).unwrap_or_default();
-                for child_ref in children {
-                    if let Some(child) = inodes.get(child_ref.ino) {
-                        match child.kind {
-                            InodeKind::File if child.is_dirty() && child.has_remote_file() => {
-                                let old_path = child.full_path.to_string();
-                                if let Some(child_mut) = inodes.get_mut(child_ref.ino) {
-                                    child_mut.pending_deletes.push(old_path);
-                                }
-                            }
-                            InodeKind::Directory => stack.push(child_ref.ino),
-                            _ => {}
-                        }
-                    }
-                }
+        // A clean child already moved on the Hub, even if a local write
+        // made it dirty during the rename RPC. Only defer the old copies the
+        // synchronous rename did not handle.
+        for (ino, old_path) in info.dirty_descendants {
+            if let Some(child) = inodes.get_mut(ino)
+                && Arc::ptr_eq(&child.full_path, &old_path)
+            {
+                child.remote_file = RemoteFile::Absent;
+                inodes.defer_rename_delete(ino, old_path.to_string());
             }
         }
 
@@ -4160,22 +4227,39 @@ struct RenameInfo {
     /// Descendant clean files to rename on the remote (dir renames only):
     /// old path and xet hash.
     descendant_files: Vec<(String, String)>,
+    dirty_descendants: Vec<(u64, Arc<str>)>,
 }
 
-/// Unregisters the rename `rename_validate` registered (`InodeTable::renames`)
-/// when dropped, also on error.
-struct RenameMark {
+/// Keep the synchronous Hub mutation marked through local publication, also
+/// clearing the mark on unwind/cancellation.
+struct NamespaceWrite {
     inode_table: Arc<RwLock<InodeTable>>,
-    old_path: String,
+    old_path: Option<String>,
     new_path: String,
 }
 
-impl Drop for RenameMark {
+impl NamespaceWrite {
+    fn begin(
+        inode_table: &Arc<RwLock<InodeTable>>,
+        inodes: &mut InodeTable,
+        old_path: Option<String>,
+        new_path: String,
+    ) -> Self {
+        inodes.add_namespace_write(old_path.clone(), new_path.clone());
+        Self {
+            inode_table: Arc::clone(inode_table),
+            old_path,
+            new_path,
+        }
+    }
+}
+
+impl Drop for NamespaceWrite {
     fn drop(&mut self) {
         self.inode_table
             .write()
             .expect("inodes poisoned")
-            .remove_rename(&self.old_path, &self.new_path);
+            .end_namespace_write(self.old_path.as_deref(), &self.new_path);
     }
 }
 

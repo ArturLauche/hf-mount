@@ -349,7 +349,13 @@ async fn flush_loop(
             })
             .collect();
 
-        if !dirty_inos.is_empty() {
+        if !dirty_inos.is_empty()
+            || !inodes
+                .read()
+                .expect("inodes poisoned")
+                .abandoned_rename_deletes
+                .is_empty()
+        {
             info!("Flushing batch of {} dirty file(s)", dirty_inos.len());
             flush_batch(
                 dirty_inos,
@@ -422,7 +428,7 @@ struct FlushItem {
     ino: u64,
     full_path: String,
     staging_path: PathBuf,
-    pending_deletes: Vec<String>,
+    has_pending_deletes: bool,
     dirty_generation: u64,
     size: u64,
     /// Hash from the last successful commit, used to skip redundant Hub commits
@@ -491,10 +497,52 @@ impl<'a> FlushMark<'a> {
         loop {
             let wait = {
                 let mut table = inodes.write().expect("inodes poisoned");
-                if !table.overlaps_rename(&batch) {
+                if !table.overlaps_namespace_write(&batch) {
                     debug_assert!(table.flushing.is_empty()); // one flush_loop per mount
                     table.flushing = batch;
                     return Self(inodes);
+                }
+                table.names_changed.clone().notified_owned()
+            };
+            wait.await;
+        }
+    }
+
+    async fn reserve_deletes(&self, items: &[FlushItem], adds: &[BatchOp]) -> Vec<BatchOp> {
+        if !items.iter().any(|item| item.has_pending_deletes)
+            && self
+                .0
+                .read()
+                .expect("inodes poisoned")
+                .abandoned_rename_deletes
+                .is_empty()
+        {
+            return Vec::new();
+        }
+        let added: HashSet<_> = adds
+            .iter()
+            .filter_map(|op| match op {
+                BatchOp::AddFile { path, .. } => Some(path.as_str()),
+                BatchOp::DeleteFile { .. } => None,
+            })
+            .collect();
+        loop {
+            let wait = {
+                let mut table = self.0.write().expect("inodes poisoned");
+                // Re-read after uploading: a newer publication may have already
+                // consumed an old name. An add in this batch consumes it too.
+                let paths: HashSet<_> = items
+                    .iter()
+                    .filter_map(|item| table.get(item.ino))
+                    .flat_map(|entry| &entry.pending_deletes)
+                    .chain(&table.abandoned_rename_deletes)
+                    .filter(|p| !added.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                if paths.iter().all(|p| !table.in_namespace_write(p)) {
+                    let ops = paths.iter().map(|p| BatchOp::DeleteFile { path: p.clone() }).collect();
+                    table.flushing_deletes = paths;
+                    return ops;
                 }
                 table.names_changed.clone().notified_owned()
             };
@@ -507,6 +555,7 @@ impl Drop for FlushMark<'_> {
     fn drop(&mut self) {
         let mut table = self.0.write().expect("inodes poisoned");
         table.flushing = HashSet::new();
+        table.flushing_deletes = HashSet::new();
         table.names_changed.notify_waiters();
     }
 }
@@ -574,23 +623,16 @@ async fn flush_batch(
                     ino,
                     full_path: entry.full_path.to_string(),
                     staging_path,
-                    pending_deletes: entry.pending_deletes.clone(),
+                    has_pending_deletes: !entry.pending_deletes.is_empty(),
                     dirty_generation: entry.dirty_generation,
                     size: entry.size,
-                    prev_xet_hash: entry.xet_hash.clone(),
+                    prev_xet_hash: (entry.remote_file == super::inode::RemoteFile::MatchesHash)
+                        .then(|| entry.xet_hash.clone())
+                        .flatten(),
                 })
             })
             .collect()
     };
-
-    if to_flush.is_empty() {
-        drop(names);
-        // Drop guards before gc — gc_one acquires the same per-inode locks.
-        drop(_staging_guards);
-        // Still reclaim if other clean staging files pushed us over budget.
-        staging.gc(inodes).await;
-        return;
-    }
 
     let upload_results = match upload_chunks(xet_sessions, &to_flush).await {
         Ok(files) => files,
@@ -609,10 +651,6 @@ async fn flush_batch(
     // gc() calls below (which acquire the same per-inode locks) can proceed.
     drop(_staging_guards);
 
-    if upload_results.is_empty() {
-        return;
-    }
-
     let mtime_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -620,11 +658,10 @@ async fn flush_batch(
 
     // Hub API requires all adds before all deletes.
     let mut ops = Vec::new();
-    let mut delete_ops = Vec::new();
     let mut unchanged = vec![false; to_flush.len()];
 
     for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
-        if item.pending_deletes.is_empty() && item.prev_xet_hash.as_deref() == Some(file_info.hash()) {
+        if !item.has_pending_deletes && item.prev_xet_hash.as_deref() == Some(file_info.hash()) {
             debug!(
                 "flush_batch: unchanged ino={} path={} (hash {})",
                 item.ino,
@@ -647,9 +684,6 @@ async fn flush_batch(
             mtime: mtime_ms,
             content_type: None,
         });
-        for old_path in &item.pending_deletes {
-            delete_ops.push(BatchOp::DeleteFile { path: old_path.clone() });
-        }
     }
 
     // Clear dirty on unchanged files without waiting for the Hub round-trip.
@@ -668,7 +702,10 @@ async fn flush_batch(
         }
     }
 
-    ops.append(&mut delete_ops);
+    // Staging locks are already released. A publisher that owns an old name
+    // can finish before we decide whether cleanup is still required.
+    let delete_ops = names.reserve_deletes(&to_flush, &ops).await;
+    ops.extend(delete_ops);
 
     if ops.is_empty() {
         drop(names);
@@ -695,6 +732,8 @@ async fn flush_batch(
 
     {
         let mut inode_table = inodes.write().expect("inodes poisoned");
+        // Hub operations are acknowledged independently of data generations.
+        inode_table.retire_rename_deletes(&ops);
         for (i, (item, file_info)) in to_flush.iter().zip(upload_results.iter()).enumerate() {
             if !unchanged[i]
                 && let Some(entry) = inode_table.get_mut(item.ino)
@@ -729,7 +768,7 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
             ino,
             full_path: ino.to_string(),
             staging_path: path.clone(),
-            pending_deletes: Vec::new(),
+            has_pending_deletes: false,
             dirty_generation: 1,
             size: 1,
             prev_xet_hash: None,
