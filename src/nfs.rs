@@ -77,6 +77,17 @@ fn prune_expired_listings(listings: &mut DirectoryListings, now: Instant) {
     });
 }
 
+// A local or multi-block read normally owns the backing allocation.
+// Shared range slices still copy. Do not retain a large backing block
+// for a short response, e.g. a read near EOF.
+fn reply_bytes(bytes: bytes::Bytes) -> Vec<u8> {
+    let mut data = Vec::from(bytes);
+    if data.capacity() > data.len().saturating_mul(2) {
+        data.shrink_to_fit();
+    }
+    data
+}
+
 // ── NFS Adapter ────────────────────────────────────────────────────────
 
 pub struct NFSAdapter {
@@ -382,7 +393,7 @@ impl NFSFileSystem for NFSAdapter {
         self.handle_pool.lock().expect("handle_pool poisoned").unpin(id);
 
         match result {
-            Ok((bytes, eof)) => Ok((bytes.to_vec(), eof)),
+            Ok((bytes, eof)) => Ok((reply_bytes(bytes), eof)),
             Err(libc::EBADF) => {
                 // unlink/rename can remove() a pinned entry while a read is
                 // in flight. Drop the stale entry and retry once with a
@@ -400,7 +411,7 @@ impl NFSFileSystem for NFSAdapter {
                     .map_err(errno_to_nfs)?;
                 let result = self.virtual_fs.read(handle, offset, count).await;
                 let _ = self.virtual_fs.release(handle).await;
-                result.map(|(b, eof)| (b.to_vec(), eof)).map_err(errno_to_nfs)
+                result.map(|(b, eof)| (reply_bytes(b), eof)).map_err(errno_to_nfs)
             }
             Err(err) => Err(errno_to_nfs(err)),
         }
@@ -1264,6 +1275,23 @@ mod tests {
     use super::*;
     use crate::test_mocks::{MockHub, MockXet, TestOpts, make_test_vfs};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_reply_reuses_owned_payload_but_not_oversized_storage() {
+        let owned = bytes::Bytes::from(vec![7; 1 << 20]);
+        let ptr = owned.as_ptr();
+        let reply = reply_bytes(owned);
+        assert_eq!(reply.as_ptr(), ptr);
+        let full = bytes::Bytes::from(vec![9; 1 << 20]);
+        let mut partial = reply_bytes(full.slice(3..12));
+        partial[0] = 2;
+        assert_eq!(full[3], 9);
+        let slice = full.slice(17..20);
+        drop(full);
+        let tail = reply_bytes(slice);
+        assert_eq!(tail, [9; 3]);
+        assert!(tail.capacity() < 1 << 20);
+    }
 
     /// Regression: a WRITE that arrives after a prior READ has populated the
     /// pool with a Lazy/read-only handle must NOT surface as `NFS3ERR_STALE`.

@@ -8903,3 +8903,170 @@ fn rename_in_flight_is_safe_from_updates_prunes_and_entries_without_hash() {
         );
     });
 }
+
+#[test]
+fn caller_owned_reads_keep_cache_stats_eof_and_unwritten_tail() {
+    let rt = new_runtime();
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let data = b"abcdefghij";
+    hub.add_file("weights", 10, Some("ab12"), None);
+    xet.add_file("ab12", data);
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("files/ab")).unwrap();
+    std::fs::write(temp.path().join("files/ab/ab12"), data).unwrap();
+    let cache = FileCache::new(temp.path(), 100).unwrap();
+    for cached in [false, true] {
+        let opts = TestOpts {
+            file_cache: cached.then(|| cache.clone()),
+            ..Default::default()
+        };
+        let fs = make_test_vfs(hub.clone(), xet.clone(), opts, &rt);
+        rt.block_on(async {
+            let ino = fs.lookup(ROOT_INODE, "weights").await.unwrap().ino;
+            let fh = fs.open(ino, false, false, None).await.unwrap();
+            let mut out = [0xaa; 5];
+            assert_eq!(fs.read_into(fh, 2, &mut out).await.unwrap(), (5, false));
+            assert_eq!(&out, b"cdefg");
+            assert_eq!(fs.read_into(fh, 8, &mut out).await.unwrap(), (2, true));
+            assert_eq!(&out, b"ijefg");
+            assert_eq!(fs.read_into(fh, 10, &mut out).await.unwrap(), (0, true));
+            assert_eq!(&out, b"ijefg");
+            fs.release(fh).await.unwrap();
+            assert_eq!(fs.read_into(fh, 0, &mut out).await, Err(libc::EBADF));
+        });
+    }
+    assert_eq!(cache.stats.snapshot(), [1, 0, 7, 0]);
+}
+
+#[test]
+fn sparse_staging_gc_rechecks_pins_writes_and_renames() {
+    let hub = MockHub::new();
+    for name in ["active", "dirty", "moving", "queued", "cold"] {
+        hub.add_file(name, 2, Some("ab12"), None);
+    }
+    for i in 0..256 {
+        hub.add_dir(&format!("unstaged-{i}"));
+    }
+    let (rt, fs) = vfs_advanced_with_gc(&hub, &MockXet::new());
+    let dir = fs.staging.dir().unwrap();
+    let ino = |name| {
+        fs.inode_table
+            .read()
+            .unwrap()
+            .lookup_child(ROOT_INODE, name)
+            .unwrap()
+            .inode
+    };
+    let [active, dirty, moving, queued, cold] = ["active", "dirty", "moving", "queued", "cold"].map(ino);
+    for id in [active, dirty, moving, queued, cold] {
+        std::fs::write(dir.path(id), b"ok").unwrap();
+        dir.resize_bytes(0, 2);
+    }
+    for foreign in ["http_12", "ino_zz", "ino_02", "ino_3.tmp"] {
+        std::fs::write(dir.root().join(foreign), b"foreign").unwrap();
+    }
+    assert!(dir.sparse_staging(fs.inode_table.read().unwrap().len()));
+    assert_eq!(dir.staged_inodes().unwrap().len(), 5);
+    {
+        let mut table = fs.inode_table.write().unwrap();
+        table.bump_open_handles(active);
+        table.get_mut(dirty).unwrap().set_dirty();
+        table.add_namespace_write(Some("moving".into()), "next".into());
+        table.get_mut(queued).unwrap().pending_deletes.push("old".into());
+        assert_eq!(table.staging_gc_candidates(None), [cold]);
+    }
+    rt.block_on(async {
+        assert_eq!(fs.staging.gc(&fs.inode_table).await, 1);
+        assert!(!dir.path(cold).exists());
+        for id in [active, dirty, moving, queued] {
+            assert!(dir.path(id).exists());
+            assert!(!fs.staging.gc_one(id, &fs.inode_table).await);
+        }
+        let lock = fs.staging.lock(active);
+        let guard = lock.lock().await;
+        fs.inode_table.read().unwrap().drop_open_handles(active);
+        let mut gc = std::pin::pin!(fs.staging.gc_one(active, &fs.inode_table));
+        assert!(futures::poll!(&mut gc).is_pending());
+        fs.inode_table.read().unwrap().bump_open_handles(active);
+        drop(guard);
+        assert!(!gc.await, "an opener acquired the inode while GC waited");
+        let mut table = fs.inode_table.write().unwrap();
+        table.drop_open_handles(active);
+        table.get_mut(dirty).unwrap().clear_dirty_if(1);
+        table.end_namespace_write(Some("moving"), "next");
+        table.get_mut(queued).unwrap().pending_deletes.clear();
+    });
+    assert_eq!(rt.block_on(fs.staging.gc(&fs.inode_table)), 4);
+    assert_eq!(dir.bytes_used(), 0);
+    assert!(dir.root().join("http_12").exists());
+    assert!(dir.root().join("ino_02").exists());
+}
+
+#[test]
+fn negative_cache_expires_bounded_batches_without_retiring_live_misses() {
+    let (_rt, fs) = vfs_simple(&MockHub::new(), &MockXet::new());
+    {
+        let mut cache = fs.negative_cache.write().unwrap();
+        for n in 0..NEG_CACHE_CAPACITY {
+            let age = if n < 200 {
+                Duration::from_secs(2)
+            } else {
+                Duration::ZERO
+            };
+            cache.insert(format!("path-{n}"), Instant::now() - age);
+        }
+    }
+    fs.negative_cache_insert("cold".into());
+    let cache = fs.negative_cache.read().unwrap();
+    assert_eq!(cache.len(), NEG_CACHE_CAPACITY - 128 + 1);
+    assert!(cache.contains_key("cold"));
+    assert!((200..NEG_CACHE_CAPACITY).all(|n| cache.contains_key(&format!("path-{n}"))));
+}
+
+#[test]
+fn saturated_file_cache_keeps_range_reads_and_warms_on_reopen() {
+    let rt = new_runtime();
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.add_file("weights", 5, Some("ab12"), None);
+    xet.add_file("ab12", b"hello");
+    let temp = tempfile::tempdir().unwrap();
+    let cache = FileCache::new(temp.path(), 1024).unwrap();
+    let held: Vec<_> = (0..256)
+        .filter_map(|i| {
+            cache.prepare_populate(&format!("held{i}"), Some(1), false, |_| async {
+                panic!("reservations must not start downloads")
+            })
+        })
+        .collect();
+    assert!(!held.is_empty() && held.len() < 256);
+    let fs = make_test_vfs(
+        hub,
+        xet.clone(),
+        TestOpts {
+            file_cache: Some(cache.clone()),
+            ..Default::default()
+        },
+        &rt,
+    );
+    rt.block_on(async {
+        let ino = fs.lookup(ROOT_INODE, "weights").await.unwrap().ino;
+        let fh = fs.open(ino, false, false, None).await.unwrap();
+        assert_eq!(fs.read(fh, 1, 3).await.unwrap().0.as_ref(), b"ell");
+        fs.release(fh).await.unwrap();
+        assert_eq!(xet.download_to_file_calls.load(Ordering::Relaxed), 0);
+        drop(held);
+        let fh = fs.open(ino, false, false, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cache.contains("ab12").await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(xet.download_to_file_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs.read(fh, 0, 5).await.unwrap().0.as_ref(), b"hello");
+        fs.release(fh).await.unwrap();
+    });
+}

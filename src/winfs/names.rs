@@ -142,6 +142,9 @@ fn upcase(c: char) -> char {
 
 /// Case-insensitive comparison approximating the Windows upcase table.
 pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
     a.chars().map(upcase).eq(b.chars().map(upcase))
 }
 

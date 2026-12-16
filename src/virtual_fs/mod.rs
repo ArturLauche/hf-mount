@@ -580,6 +580,9 @@ impl VirtualFs {
     /// `INVAL_BATCH_SIZE` with a `INVAL_BATCH_PAUSE` between chunks so the
     /// kernel's reverse-notify path doesn't starve concurrent FUSE ops.
     async fn lru_evict_sweep(&self, soft_limit: usize) -> usize {
+        if self.entry_invalidator.get().is_none() {
+            return 0;
+        }
         let candidates = {
             let inodes = self.inode_table.read().expect("inodes poisoned");
             let len = inodes.len();
@@ -591,10 +594,6 @@ impl VirtualFs {
         if candidates.is_empty() {
             return 0;
         }
-        if self.entry_invalidator.get().is_none() {
-            return 0;
-        }
-
         let mut to_evict = Vec::with_capacity(candidates.len());
         let mut iter = candidates.into_iter();
         loop {
@@ -857,12 +856,15 @@ impl VirtualFs {
             None => Ok(None),
         };
         let mut inodes = self.inode_table.write().expect("inodes poisoned");
-        if self.listing_is_fresh(directory.current(&inodes)?) {
+        let parent = directory.current(&inodes)?;
+        if self.listing_is_fresh(parent) {
             return Ok(false);
         }
         let local_entries = local_entries?;
-        let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Only pre-existing names can go stale. Share their strings with
+        // the inode table; a cold listing needs no second copy of its names.
+        let mut missing = parent.child_index.clone();
+        let mut seen_dirs = std::collections::HashSet::new();
         // Entries skipped for a rename in flight: the listing stays stale, so
         // the next lookup after the rename re-lists and sees them.
         let mut skipped_rename = false;
@@ -876,10 +878,10 @@ impl VirtualFs {
             // Convert absolute bucket path to path relative to current directory.
             // e.g. prefix="models" → "models/bert/config.json" → "bert/config.json"
             let rel_path = if prefix.is_empty() {
-                entry.path.clone()
+                entry.path.as_str()
             } else {
                 match crate::hub_api::strict_descendant_rel(&entry.path, prefix) {
-                    Some(rel) => rel.to_string(),
+                    Some(rel) => rel,
                     // list_tree guarantees strict descendants; skip defensively.
                     None => continue,
                 }
@@ -890,7 +892,7 @@ impl VirtualFs {
             let nested = rel_path.split_once('/');
             if self.overlay()
                 && inodes
-                    .lookup_child(parent_ino, nested.map_or(rel_path.as_str(), |(dir, _)| dir))
+                    .lookup_child(parent_ino, nested.map_or(rel_path, |(dir, _)| dir))
                     .is_some_and(|child| child.is_dirty())
             {
                 continue;
@@ -898,7 +900,9 @@ impl VirtualFs {
 
             if let Some((dir_name, _)) = nested {
                 // Nested path → create the immediate subdirectory only (lazy-loaded later)
-                if seen_dirs.insert(dir_name.to_string()) {
+                if !seen_dirs.contains(dir_name) {
+                    seen_dirs.insert(dir_name.to_string());
+                    missing.remove(dir_name);
                     let dir_full_path = if prefix.is_empty() {
                         dir_name.to_string()
                     } else {
@@ -935,6 +939,7 @@ impl VirtualFs {
                     self.file_mode
                 };
 
+                missing.remove(rel_path);
                 let ino = inodes.insert(
                     parent_ino,
                     rel_path.to_string(),
@@ -947,8 +952,6 @@ impl VirtualFs {
                     self.uid,
                     self.gid,
                 );
-                let rel_name = rel_path.to_string();
-                seen_names.insert(rel_name);
                 if let Some(oid) = entry.oid
                     && let Some(e) = inodes.get_mut(ino)
                 {
@@ -961,31 +964,17 @@ impl VirtualFs {
         // in the Hub listing. Skip dirty files (local writes take precedence),
         // files with open handles (in-flight reads/writes), and directories
         // created locally (an empty directory has no Hub object to be listed).
-        if let Some(parent) = inodes.get(parent_ino) {
-            let stale: Vec<u64> = parent
-                .children
-                .iter()
-                .filter(|c| {
-                    let in_listing = seen_names.contains(&*c.name) || seen_dirs.contains(&*c.name);
-                    if in_listing {
-                        return false;
-                    }
-                    inodes
-                        .get(c.ino)
-                        .is_some_and(|e| !inodes.is_held_locally(e) && !e.created_locally)
-                })
-                .map(|c| c.ino)
-                .collect();
-            let stale: Vec<u64> = stale
-                .into_iter()
-                .filter(|&ino| {
-                    !inodes.has_dirty_or_open_descendants(ino) && !inodes.has_locally_created_descendants(ino)
-                })
-                .collect();
-            inodes.detach_children_for_removal(parent_ino, &stale);
-            for ino in stale {
-                inodes.remove(ino);
-            }
+        let stale: Vec<_> = missing
+            .into_values()
+            .filter(|&ino| {
+                inodes.get(ino).is_some_and(|e| !e.created_locally)
+                    && !inodes.has_dirty_or_open_descendants(ino)
+                    && !inodes.has_locally_created_descendants(ino)
+            })
+            .collect();
+        inodes.detach_children_for_removal(parent_ino, &stale);
+        for ino in stale {
+            inodes.remove(ino);
         }
 
         if let Some(snapshot) = local_entries {
@@ -1280,20 +1269,17 @@ impl VirtualFs {
         Ok(file_handle)
     }
 
-    /// Fire-and-forget background populate of the whole-file cache. Failures
-    /// are logged inside `FileCache::populate`; the read path still works
-    /// via the lazy CAS handle returned to the caller.
+    /// Only speculative fills are bounded. The lazy CAS handle remains
+    /// available independently of queue pressure and download failures.
     fn spawn_populate_file_cache(&self, xet_hash: String, file_size: u64) {
-        let Some(fc) = self.file_cache.clone() else { return };
+        let Some(fc) = &self.file_cache else { return };
         let xet = self.xet_sessions.clone();
-        self.runtime.spawn(async move {
-            let hash_for_dl = xet_hash.clone();
-            let _ = fc
-                .populate(&xet_hash, Some(file_size), move |dest| async move {
-                    xet.download_to_file(&hash_for_dl, file_size, &dest).await
-                })
-                .await;
-        });
+        let hash_for_dl = xet_hash.clone();
+        if let Some(fill) = fc.prepare_populate(&xet_hash, Some(file_size), false, move |dest| async move {
+            xet.download_to_file(&hash_for_dl, file_size, &dest).await
+        }) {
+            self.runtime.spawn(fill);
+        }
     }
 
     /// Check if a path is in the negative cache (and not expired).
@@ -1307,23 +1293,16 @@ impl VirtualFs {
         self.negative_cache.write().expect("neg_cache poisoned").remove(path);
     }
 
-    /// Insert a path into the negative cache, evicting if at capacity.
-    /// Eviction is amortized: instead of scanning all entries, we sample a
-    /// bounded batch to keep the write lock duration constant regardless of cache size.
+    /// Expire up to 128 misses at a single point in time. When none
+    /// expired, avoid a clock read per entry in the full cache.
     fn negative_cache_insert(&self, path: String) {
         let mut cache = self.negative_cache.write().expect("neg_cache poisoned");
         let now = Instant::now();
         if cache.len() >= NEG_CACHE_CAPACITY {
-            // Evict up to 128 expired entries (bounded scan, not full retain).
-            let expired: Vec<String> = cache
-                .iter()
-                .filter(|(_, ts)| ts.elapsed() >= self.negative_ttl)
+            cache
+                .extract_if(|_, ts| now.saturating_duration_since(*ts) >= self.negative_ttl)
                 .take(128)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in &expired {
-                cache.remove(key);
-            }
+                .for_each(drop);
             // If still full after evicting expired, drop the oldest sampled entry.
             if cache.len() >= NEG_CACHE_CAPACITY
                 && let Some(oldest_key) = cache
@@ -1813,6 +1792,19 @@ impl VirtualFs {
         self.collect_dir_entries(ino, ToString::to_string).await
     }
 
+    /// Inspect a current listing without materializing a directory page.
+    /// The callback holds the table read lock and must not perform I/O.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn inspect_directory<R>(
+        &self,
+        ino: u64,
+        inspect: impl FnOnce(&InodeTable, &InodeEntry) -> R,
+    ) -> VirtualFsResult<R> {
+        self.ensure_children_loaded(ino).await?;
+        let inodes = self.inode_table.read().expect("inodes poisoned");
+        Ok(inspect(&inodes, inodes.get(ino).ok_or(libc::ENOENT)?))
+    }
+
     /// Snapshot one directory under a single inode-table read lock, letting
     /// the caller build its own entries from the inode, shared name and
     /// attributes. NFS uses this to cache a paginated enumeration without a
@@ -2248,43 +2240,60 @@ impl VirtualFs {
         Ok(file_handle)
     }
 
-    /// Read data from an open file. Returns `(data, eof)`.
+    /// Keep a handle reference alive across concurrent release, but never
+    /// hold the open-files lock during I/O.
+    fn read_target(&self, file_handle: u64) -> VirtualFsResult<ReadTarget> {
+        let files = self.open_files.read().expect("open_files poisoned");
+        match files.get(&file_handle) {
+            Some(OpenFile::Local { file, kind, .. }) => Ok(ReadTarget::LocalFd(
+                file.clone(),
+                *kind == LocalHandleKind::FileCacheRead,
+            )),
+            Some(OpenFile::Lazy { reader, .. }) => Ok(ReadTarget::Remote(reader.clone())),
+            Some(OpenFile::Streaming { .. }) | None => Err(libc::EBADF),
+        }
+    }
+
+    fn read_local(&self, file: &File, from_cache: bool, offset: u64, out: &mut [u8]) -> VirtualFsResult<(usize, bool)> {
+        let n = read_at(file, out, offset).map_err(|e| crate::error::io_errno(&e))?;
+        if from_cache && let Some(fc) = &self.file_cache {
+            fc.stats.served(n as u64);
+        }
+        Ok((n, n < out.len()))
+    }
+
+    /// Read data from an open file. Returns (data, eof).
     pub async fn read(&self, file_handle: u64, offset: u64, size: u32) -> VirtualFsResult<(Bytes, bool)> {
         debug!("read: fh={}, offset={}, size={}", file_handle, offset, size);
-
-        // Extract what we need under the lock, then release it.
-        // Clone Arc<File> so the FD stays alive even if release() runs concurrently.
-        let read_target = {
-            let files = self.open_files.read().expect("open_files poisoned");
-            match files.get(&file_handle) {
-                Some(OpenFile::Local { file, kind, .. }) => {
-                    ReadTarget::LocalFd(file.clone(), *kind == LocalHandleKind::FileCacheRead)
-                }
-                Some(OpenFile::Lazy { reader, .. }) => ReadTarget::Remote(reader.clone()),
-                // write-only, not readable
-                Some(OpenFile::Streaming { .. }) => return Err(libc::EBADF), // write-only, not readable
-                None => return Err(libc::EBADF), // handle already closed (race with release)
-            }
-        };
-
-        match read_target {
-            ReadTarget::LocalFd(file, from_file_cache) => {
+        match self.read_target(file_handle)? {
+            ReadTarget::LocalFd(file, cached) => {
                 let mut buf = BytesMut::zeroed(size as usize);
-                // Positional read (pread on Unix): thread-safe, no shared seek
-                // cursor. Arc<File> keeps the handle alive.
-                match read_at(&file, &mut buf, offset) {
-                    Err(e) => Err(crate::error::io_errno(&e)),
-                    Ok(n) => {
-                        if from_file_cache && let Some(fc) = &self.file_cache {
-                            fc.stats.served(n as u64);
-                        }
-                        buf.truncate(n);
-                        let eof = (n as u32) < size;
-                        Ok((buf.freeze(), eof))
-                    }
-                }
+                let (n, eof) = self.read_local(&file, cached, offset, &mut buf)?;
+                buf.truncate(n);
+                Ok((buf.freeze(), eof))
             }
             ReadTarget::Remote(reader) => reader.read(offset, size).await,
+        }
+    }
+
+    /// WinFsp already owns a destination buffer. Read local files directly
+    /// into it; remote reads still use the shared block and read-ahead path.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn read_into(
+        &self,
+        file_handle: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> VirtualFsResult<(usize, bool)> {
+        debug!("read: fh={}, offset={}, size={}", file_handle, offset, out.len());
+        match self.read_target(file_handle)? {
+            ReadTarget::LocalFd(file, cached) => self.read_local(&file, cached, offset, out),
+            ReadTarget::Remote(reader) => {
+                let size = u32::try_from(out.len()).map_err(|_| libc::EINVAL)?;
+                let (data, eof) = reader.read(offset, size).await?;
+                out[..data.len()].copy_from_slice(&data);
+                Ok((data.len(), eof))
+            }
         }
     }
 

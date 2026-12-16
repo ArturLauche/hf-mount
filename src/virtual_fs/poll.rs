@@ -13,6 +13,30 @@ use super::inode::{InodeKind, InodeTable, ROOT_INODE};
 use super::revalidate::{queue_file_invalidation, remove_remote_file};
 use super::{InvalKind, Invalidator};
 
+/// A failed listing is not proof of deletion. Its parent must have
+/// been polled and the child must be absent as a directory. Parents
+/// come first so a confirmed removal can cascade down a vanished tree.
+fn confirm_removed_dirs(failed: &mut [String], polled: &mut HashSet<String>, entries: &[crate::hub_api::TreeEntry]) {
+    if failed.is_empty() {
+        return;
+    }
+    failed.sort_by_key(|p| p.matches('/').count());
+    // Index only failures, not the potentially much larger tree.
+    let mut absent: HashSet<_> = failed.iter().map(String::as_str).collect();
+    for entry in entries {
+        if entry.entry_type == "directory" && absent.remove(entry.path.as_str()) && absent.is_empty() {
+            return;
+        }
+    }
+    for path in failed.iter() {
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        if polled.contains(parent) && absent.contains(path.as_str()) {
+            info!("Remote directory deletion detected: {}", path);
+            polled.insert(path.clone());
+        }
+    }
+}
+
 /// Exponential backoff shared by the remote-change loops: `base * 2^exp`,
 /// with the exponent capped so a Hub that keeps failing with 401 (token
 /// expired) or a transient status (429/5xx — polling harder only feeds the
@@ -309,23 +333,7 @@ impl super::VirtualFs {
                 }
             }
         }
-        // For failed prefixes, check if the parent was polled successfully
-        // and the dir no longer appears in its listing. If so, the dir was
-        // deleted remotely — mark it as polled so its files get cleaned up.
-        // Sort by depth (parents first) so nested deletions cascade correctly.
-        failed_prefixes.sort_by_key(|p| p.matches('/').count());
-        for failed in &failed_prefixes {
-            let parent = failed.rsplit_once('/').map_or("", |(p, _)| p);
-            if polled_prefixes.contains(parent) {
-                let dir_still_exists = all_entries
-                    .iter()
-                    .any(|e| e.entry_type == "directory" && e.path == *failed);
-                if !dir_still_exists {
-                    info!("Remote directory deletion detected: {}", failed);
-                    polled_prefixes.insert(failed.clone());
-                }
-            }
-        }
+        confirm_removed_dirs(&mut failed_prefixes, &mut polled_prefixes, &all_entries);
         // A failed prefix that wasn't confirmed deleted leaves its files
         // unreconciled this round.
         let complete = failed_prefixes.iter().all(|p| polled_prefixes.contains(p));

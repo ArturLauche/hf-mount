@@ -2,6 +2,39 @@ use super::*;
 use crate::hub_api::TreeEntry;
 use crate::virtual_fs::{NEG_CACHE_CAPACITY, VirtualFs};
 
+#[test]
+fn failed_poll_removes_only_confirmed_missing_directories() {
+    let entry = |path: &str, kind: &str| TreeEntry {
+        path: path.into(),
+        entry_type: kind.into(),
+        size: None,
+        xet_hash: None,
+        oid: None,
+        mtime: None,
+    };
+    let entries = [entry("keep", "directory"), entry("replaced", "file")];
+    let mut failed = [
+        "gone/sub/leaf",
+        "keep/sub",
+        "gone/sub",
+        "unvisited/sub",
+        "gone",
+        "keep",
+        "replaced",
+    ]
+    .map(String::from);
+    let mut polled = HashSet::from([String::new()]);
+    confirm_removed_dirs(&mut failed, &mut polled, &entries);
+    assert_eq!(
+        polled,
+        HashSet::from(["", "gone", "gone/sub", "gone/sub/leaf", "replaced"].map(String::from))
+    );
+
+    let mut unconfirmed = HashSet::new();
+    confirm_removed_dirs(&mut failed, &mut unconfirmed, &entries);
+    assert!(unconfirmed.is_empty(), "a failed root cannot confirm a child deletion");
+}
+
 /// Reconcile one new file in each of 512 loaded directories while most
 /// cached misses belong to unaffected directories. Setup is outside the timer.
 #[test]

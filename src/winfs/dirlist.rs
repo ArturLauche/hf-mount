@@ -6,6 +6,38 @@
 //! stable order. We present `.` and `..` first (non-root directories only),
 //! then the remaining names sorted by Unicode code point.
 
+/// Shell probes must use the current parent listing, never a separate
+/// HEAD request. Only copy a matched name, not the whole directory.
+#[cfg(any(windows, test))]
+pub(crate) async fn listed_child(
+    vfs: &crate::virtual_fs::VirtualFs,
+    parent: u64,
+    name: &str,
+    exact: bool,
+    case_fallback: bool,
+) -> crate::virtual_fs::VirtualFsResult<Option<(u64, String)>> {
+    use super::names;
+
+    vfs.inspect_directory(parent, |table, dir| {
+        if exact && let Some(hit) = table.lookup_child(parent, name) {
+            return Some((hit.inode, name.to_string()));
+        }
+        if !case_fallback {
+            return None;
+        }
+        // Validate only names that can match. A hidden symlink still
+        // participates in ambiguity detection, as in the full listing.
+        let mut matches = dir.children.iter().filter(|child| {
+            names::eq_ignore_case(name, &child.name)
+                && names::is_representable(&child.name)
+                && table.get(child.ino).is_some()
+        });
+        let hit = matches.next()?;
+        matches.next().is_none().then(|| (hit.ino, hit.name.to_string()))
+    })
+    .await
+}
+
 /// A sorted listing of one directory, captured when an enumeration starts.
 #[derive(Debug, Clone)]
 pub struct DirSnapshot<T> {
@@ -82,6 +114,57 @@ impl<T> DirSnapshot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_lookup_preserves_exact_precedence_ambiguity_and_freshness() {
+        use crate::test_mocks::{MockHub, MockXet, TestOpts, make_test_vfs};
+        use crate::virtual_fs::inode::ROOT_INODE;
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let hub = MockHub::new();
+        for path in ["Thumbs.db", "THUMBS.DB", "Ärger", "nul", "folder/item"] {
+            hub.add_file(path, 5, None, None);
+        }
+        let opts = TestOpts {
+            metadata_ttl: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let vfs = make_test_vfs(hub.clone(), MockXet::new(), opts, &rt);
+        rt.block_on(async {
+            let lookup = |name, exact, fold| listed_child(&vfs, ROOT_INODE, name, exact, fold);
+            let hit = lookup("Thumbs.db", true, true).await.unwrap().unwrap();
+            assert_eq!(hit.1, "Thumbs.db");
+            assert!(lookup("thumbs.DB", true, true).await.unwrap().is_none());
+            assert!(lookup("ÄRGER", true, false).await.unwrap().is_none());
+            assert_eq!(lookup("ÄRGER", false, true).await.unwrap().unwrap().1, "Ärger");
+            assert!(lookup("NUL", false, true).await.unwrap().is_none());
+            assert!(lookup("desktop.ini", true, false).await.unwrap().is_none());
+            assert_eq!(hub.list_tree_call_count(), 1);
+            assert_eq!(hub.head_file_call_count(), 0);
+            let dir = lookup("folder", true, false).await.unwrap().unwrap().0;
+            hub.fail_next_list_tree_with_status(429);
+            assert_eq!(listed_child(&vfs, dir, "item", true, false).await, Err(libc::EAGAIN));
+            assert!(listed_child(&vfs, dir, "item", true, false).await.unwrap().is_some());
+            assert_eq!(listed_child(&vfs, hit.0, "x", true, false).await, Err(libc::ENOTDIR));
+        });
+        hub.remove_file("THUMBS.DB");
+        let vfs = make_test_vfs(
+            hub.clone(),
+            MockXet::new(),
+            TestOpts {
+                metadata_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            &rt,
+        );
+        hub.add_file("desktop.ini", 1, None, None);
+        let fresh = rt
+            .block_on(listed_child(&vfs, ROOT_INODE, "DESKTOP.INI", true, true))
+            .unwrap();
+        assert_eq!(fresh.unwrap().1, "desktop.ini");
+        assert_eq!(hub.head_file_call_count(), 0);
+    }
 
     fn snap(names: &[&str]) -> DirSnapshot<()> {
         DirSnapshot::new(names.iter().map(|n| (n.to_string(), ())).collect())
