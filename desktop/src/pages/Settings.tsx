@@ -6,8 +6,8 @@ import { Button, Input, Segmented, Spinner, Switch } from "../components/ui/prim
 import { api, errorInfo } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { copyText, openUrl, pickFolder, WINFSP_REPO_URL } from "../lib/native";
-import { useApp } from "../lib/state";
-import type { Settings, Theme } from "../lib/types";
+import { useApp, useWindowVisible } from "../lib/state";
+import type { AppInfo, Settings, Theme } from "../lib/types";
 import { useGuard } from "../hooks/useGuard";
 
 const GB = 1_000_000_000;
@@ -26,7 +26,15 @@ const TTLS = [
 ];
 
 export function SettingsPage() {
-  const { settings, updateSettings, appInfo, overview } = useApp();
+  const { settings, updateSettings, overview } = useApp();
+  const [appInfo, setAppInfo] = useState<AppInfo | null | undefined>();
+  const visible = useWindowVisible();
+  useEffect(() => {
+    if (!visible || appInfo !== undefined) return;
+    let active = true;
+    void api.appInfo().then((info) => { if (active) setAppInfo(info); }, () => { if (active) setAppInfo(null); });
+    return () => { active = false; };
+  }, [appInfo, visible]);
   const toast = useToast();
   const guard = useGuard();
 
@@ -163,7 +171,7 @@ export function SettingsPage() {
             description={
               <span>
                 Use <code className="font-mono text-[12px] text-fg-2">hf-mount status</code> in a terminal to see the same drives.
-                <span className="selectable mt-0.5 block font-mono text-[12px]">{appInfo?.cli_path ?? "Not found next to the app"}</span>
+                <span className="selectable mt-0.5 block font-mono text-[12px]">{appInfo === undefined ? "Checking…" : appInfo === null ? "Unavailable" : appInfo.cli_path ?? "Not found next to the app"}</span>
               </span>
             }
           >
@@ -181,7 +189,7 @@ export function SettingsPage() {
 
         <SettingsGroup title="About">
           <SettingsRow label="hf-mount" description="Licensed under the Apache License 2.0.">
-            <span className="font-mono text-[12.5px] text-fg-2">{appInfo?.version ?? "…"}</span>
+            <span className="font-mono text-[12.5px] text-fg-2">{appInfo === null ? "Unavailable" : appInfo?.version ?? "…"}</span>
           </SettingsRow>
           <SettingsRow
             label="WinFsp"

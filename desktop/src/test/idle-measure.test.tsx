@@ -1,13 +1,13 @@
 import { Profiler } from "react";
 import { App } from "../App";
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/ui/overlay";
 import { useRelativeTime } from "../hooks/useRelativeTime";
 import { api } from "../lib/api";
 import * as native from "../lib/native";
 import { AppStateProvider, useApp } from "../lib/state";
-import type { AppInfo, MountInfo, Overview, Settings } from "../lib/types";
+import type { ActivityEvent, AppInfo, MountInfo, Overview, Settings } from "../lib/types";
 import { ActivityPage } from "../pages/Activity";
 
 vi.mock("../lib/api", async (original) => ({ ...await original<typeof import("../lib/api")>(), isTauri: true }));
@@ -128,6 +128,55 @@ describe("desktop idle and restore", () => {
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
     expect(commits).not.toHaveBeenCalled();
+    ui.unmount();
+  });
+
+  it("reuses rolling Activity rows, including bursts within one second and exact repeats", async () => {
+    latest = snapshot(["X:"]);
+    const events: ActivityEvent[] = Array.from({ length: 300 }, (_, i) => ({
+      time: "2026-01-01T00:00:00Z", level: "info", target: "X:", message: `Event ${i}`,
+    }));
+    const warning = { ...events[0]!, level: "warning" as const, message: "Upload delayed" };
+    events[296] = warning;
+    events[297] = warning;
+    vi.mocked(api.activity).mockImplementation(async () => structuredClone(events));
+    const ui = start(true);
+    await nativeVisibility(true);
+    const list = ui.getByRole("list", { name: "Events" });
+    const first = list.firstElementChild;
+    expect(first).toHaveTextContent("Event 299");
+    const rows = new Set(list.children);
+    events.shift();
+    events.push({ time: "unknown", level: "error", message: "New failure" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(list.children).toHaveLength(300);
+    expect([...list.children].filter((row) => rows.has(row))).toHaveLength(299);
+    expect(list.children[1]).toBe(first);
+    expect(list.firstElementChild).toHaveTextContent("New failure");
+    expect(list.firstElementChild?.querySelector("time")).toHaveTextContent("unknown");
+    expect(list.lastElementChild).toHaveTextContent("Event 1");
+    fireEvent.click(ui.getByRole("radio", { name: "Problems" }));
+    expect(list.children).toHaveLength(3);
+    expect(ui.getAllByText("Upload delayed")).toHaveLength(2);
+    ui.unmount();
+  });
+
+  it("reflects stat-only changes and a newly failed drive without losing its sibling", async () => {
+    latest = snapshot(["H:", "X:"]);
+    const ui = render(<App />);
+    await nativeVisibility(true);
+    const sibling = ui.getByRole("article", { name: /H:/ });
+    const drive = ui.getByRole("article", { name: /X:/ });
+    latest.mounts[1]!.stats!.bytes_read = 42;
+    latest.mounts[1]!.stats!.pending_uploads = 1;
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(drive).toHaveTextContent("42 B read");
+    expect(drive).toHaveTextContent("1 upload pending");
+    latest.mounts[1]!.state = "failed";
+    latest.mounts[1]!.error = { code: "network", message: "Network unavailable" };
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(drive).toHaveTextContent("Network unavailable");
+    expect(ui.getByRole("article", { name: /H:/ })).toBe(sibling);
     ui.unmount();
   });
 

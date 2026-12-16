@@ -130,7 +130,7 @@ if (scenario === "populated" || scenario === "errors") {
   }
 }
 
-const driverInstalled = scenario !== "nodriver";
+let driverInstalled = scenario !== "nodriver";
 
 let lost: Overview["lost"] =
   scenario === "errors"
@@ -190,7 +190,7 @@ export const previewBackend = {
         if (mounts.some((m) => m.spec.target === s.target && m.state !== "failed"))
           fail({ code: "already_mounted", message: `${s.target} is already used by hf-mount` });
         await sleep(1200);
-        if (s.id.includes("private"))
+        if (s.id.includes("private") && account.state !== "signed_in")
           fail({
             code: "auth_required",
             message: `${s.source_type} ${s.id}@main was not found, or it is private or gated`,
@@ -268,9 +268,11 @@ export const previewBackend = {
         return args.spec;
       case "app_info":
         return appInfo;
+      case "install_driver":
+        driverInstalled = true;
+        return null;
       case "open_drive":
       case "open_path":
-      case "install_driver":
       case "quit_app":
         return null;
       default:

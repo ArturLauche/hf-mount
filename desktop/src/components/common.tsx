@@ -84,19 +84,21 @@ export function SettingsRow({ label, description, children, htmlFor }: {
   );
 }
 
-export function Select<T extends string | number>({ id, value, onChange, options, label, className }: {
+export function Select<T extends string | number>({ id, value, onChange, options, label, className, disabled }: {
   id?: string;
   value: T;
   onChange: (v: T) => void;
   options: { value: T; label: string; disabled?: boolean }[];
   label?: string;
   className?: string;
+  disabled?: boolean;
 }) {
   return (
     <div className={cn("relative", className)}>
       <select
         id={id}
         aria-label={label}
+        disabled={disabled}
         value={String(value)}
         onChange={(e) => {
           const raw = e.target.value;
