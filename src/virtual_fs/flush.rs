@@ -367,13 +367,8 @@ async fn flush_loop(
 /// Drain delete queue and send as a single batch_operations call.
 /// Re-queues paths on transient failure.
 ///
-/// Note: there is a small race window between `take()` and the Hub response where
-/// `cancel_delete` cannot revoke an in-flight delete. The same race exists for dirty
-/// writes (flush_batch reads inode state, then a concurrent rename can change the path).
-/// In both cases the next flush cycle corrects the state: recreated files are dirty and
-/// get re-uploaded, clean renames send their own batch ops. The window is bounded by a
-/// single Hub round-trip (~100ms). Could be fixed with an in-flight set, but not worth
-/// the complexity given the self-healing behavior.
+/// A queued delete already sent to the Hub cannot be cancelled by
+/// `cancel_delete`. Dirty uploads use a separate namespace reservation.
 async fn flush_pending_deletes(queue: &Mutex<DeleteQueue>, hub_client: &dyn HubOps) {
     let mut batch = {
         let mut pending = queue.lock().expect("pending_deletes poisoned");
@@ -486,6 +481,36 @@ async fn upload_chunks(xet: &dyn XetOps, items: &[FlushItem]) -> Result<Vec<XetF
     Ok(results)
 }
 
+/// Reserve the batch under the same lock as rename validation. Staging
+/// locks protect file bytes only; the names must also cover the Hub RPC.
+/// Cancellation and both upload/commit errors release this reservation.
+struct FlushMark<'a>(&'a RwLock<InodeTable>);
+
+impl<'a> FlushMark<'a> {
+    async fn acquire(inodes: &'a RwLock<InodeTable>, batch: HashSet<u64>) -> Self {
+        loop {
+            let wait = {
+                let mut table = inodes.write().expect("inodes poisoned");
+                if !table.overlaps_rename(&batch) {
+                    debug_assert!(table.flushing.is_empty()); // one flush_loop per mount
+                    table.flushing = batch;
+                    return Self(inodes);
+                }
+                table.names_changed.clone().notified_owned()
+            };
+            wait.await;
+        }
+    }
+}
+
+impl Drop for FlushMark<'_> {
+    fn drop(&mut self) {
+        let mut table = self.0.write().expect("inodes poisoned");
+        table.flushing = HashSet::new();
+        table.names_changed.notify_waiters();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_batch(
     pending: Vec<u64>,
@@ -503,7 +528,11 @@ async fn flush_batch(
 
     debug!("flush_batch: deduped inos = {:?}", deduped);
 
-    // Hold per-inode staging locks across snapshot + upload + commit so concurrent
+    // Wait for earlier moves before taking any staging locks. Unlink
+    // releases its own lock before waiting for a reservation to end.
+    let names = FlushMark::acquire(inodes, seen).await;
+
+    // Hold per-inode staging locks across snapshot + upload so concurrent
     // O_TRUNC (open_advanced_write, setattr) and unlink/rename → drop_staging
     // can't truncate or remove the file xet-core is reading. Acquired before the
     // snapshot to also catch unlink that races between snapshot and upload.
@@ -555,6 +584,7 @@ async fn flush_batch(
     };
 
     if to_flush.is_empty() {
+        drop(names);
         // Drop guards before gc — gc_one acquires the same per-inode locks.
         drop(_staging_guards);
         // Still reclaim if other clean staging files pushed us over budget.
@@ -641,6 +671,7 @@ async fn flush_batch(
     ops.append(&mut delete_ops);
 
     if ops.is_empty() {
+        drop(names);
         let gc_count = staging.gc(inodes).await;
         info!(
             "Batch flush: all {} file(s) unchanged, no Hub commit needed, {} staging file(s) reclaimed",
@@ -677,6 +708,7 @@ async fn flush_batch(
         }
     }
 
+    drop(names);
     let gc_count = staging.gc(inodes).await;
 
     let changed_count = unchanged.iter().filter(|u| !**u).count();

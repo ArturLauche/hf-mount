@@ -4978,6 +4978,276 @@ fn flush_skips_hub_commit_when_hash_unchanged() {
     vfs.shutdown();
 }
 
+async fn assert_remote_bytes(hub: &MockHub, xet: &MockXet, path: &str, expected: &[u8]) {
+    let head = hub
+        .head_file(path)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing {path}"));
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("download");
+    xet.download_to_file(&head.xet_hash.unwrap(), head.size.unwrap(), &dest)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), expected, "{path}");
+}
+
+async fn rename_during_upload(vfs: &VirtualFs, gate: crate::test_mocks::UploadGate, old: &str, new: &str) {
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    // Poll rename first, after the worker captured the old name, then
+    // release the upload even if rename is waiting for its acknowledgement.
+    let rename = vfs.rename(ROOT_INODE, old, ROOT_INODE, new, false);
+    let (result, ()) = tokio::join!(biased; tokio::time::timeout(Duration::from_secs(5), rename),
+        async { gate.release.notify_one() });
+    result.unwrap().unwrap();
+}
+
+fn check_flush_rename(existing: bool, subtree: bool) {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    let (old, new) = if subtree {
+        ("old/sub/note", "new/sub/note")
+    } else {
+        ("old", "new")
+    };
+    if existing {
+        hub.add_file(old, 4, Some("original"), None);
+        xet.add_file("original", b"v100");
+    }
+    if subtree {
+        hub.add_file("old/sub/keep", 4, Some("sibling"), None);
+        xet.add_file("sibling", b"keep");
+    }
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (parent, name) = if subtree {
+            let dir = vfs.lookup(ROOT_INODE, "old").await.unwrap();
+            (vfs.lookup(dir.ino, "sub").await.unwrap().ino, "note")
+        } else {
+            (ROOT_INODE, "old")
+        };
+        let (attr, fh) = if existing {
+            let attr = vfs.lookup(parent, name).await.unwrap();
+            let fh = vfs.open(attr.ino, true, true, None).await.unwrap();
+            (attr, fh)
+        } else {
+            vfs.create(parent, name, 0o644, 0, 0, None).await.unwrap()
+        };
+        write_blocking(&vfs, attr.ino, fh, 0, b"latest").await.unwrap();
+        let gate = xet.install_upload_gate();
+        vfs.release(fh).await.unwrap();
+        rename_during_upload(&vfs, gate, "old", "new").await;
+        assert_eq!(vfs.full_path(attr.ino).as_deref(), Some(new));
+    });
+    vfs.shutdown();
+    assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+    rt.block_on(async {
+        let stale = hub.head_file(old).await.unwrap().is_some();
+        let missing = hub.head_file(new).await.unwrap().is_none();
+        assert!(
+            !stale && !missing,
+            "stale {old}={stale}, missing {new}={missing}: {:?}",
+            hub.take_batch_log()
+        );
+        assert_remote_bytes(&hub, &xet, new, b"latest").await;
+        if subtree {
+            assert!(hub.head_file("old/sub/keep").await.unwrap().is_none());
+            assert_remote_bytes(&hub, &xet, "new/sub/keep", b"keep").await;
+        }
+    });
+}
+
+#[test]
+fn flush_rename_first_upload() {
+    check_flush_rename(false, false);
+}
+
+#[test]
+fn flush_rename_existing_file() {
+    check_flush_rename(true, false);
+}
+
+#[test]
+fn flush_rename_directory_with_dirty_descendant() {
+    check_flush_rename(false, true);
+    check_flush_rename(true, true);
+}
+
+#[test]
+fn flush_rename_replaces_an_uploading_destination() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("old", 4, Some("original"), None);
+    xet.add_file("original", b"keep");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "new", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"replaced").await.unwrap();
+        let gate = xet.install_upload_gate();
+        vfs.release(fh).await.unwrap();
+        rename_during_upload(&vfs, gate, "old", "new").await;
+    });
+    vfs.shutdown();
+    rt.block_on(async {
+        assert_remote_bytes(&hub, &xet, "new", b"keep").await;
+        assert!(hub.head_file("old").await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn flush_rename_keeps_a_newer_write_and_removes_first_remote_copy() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "old", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"before").await.unwrap();
+        let gate = xet.install_upload_gate();
+        vfs.fsync(attr.ino, fh, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"latest").await.unwrap();
+        gate.release.notify_one();
+        assert!(eventually(|| !hub.batch_log.lock().unwrap().is_empty()).await);
+        assert!(vfs.is_dirty(attr.ino));
+        vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false).await.unwrap();
+        vfs.release(fh).await.unwrap();
+    });
+    vfs.shutdown();
+    assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+    rt.block_on(async {
+        assert_remote_bytes(&hub, &xet, "new", b"latest").await;
+        assert!(hub.head_file("old").await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn flush_rename_waits_for_hub_ack_and_allows_unrelated_rename() {
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
+    hub.add_file("oldest", 4, Some("other"), None);
+    xet.add_file("other", b"keep");
+    let (rt, vfs) = vfs_advanced(&hub, &xet);
+    rt.block_on(async {
+        let (attr, fh) = vfs.create(ROOT_INODE, "old", 0o644, 0, 0, None).await.unwrap();
+        write_blocking(&vfs, attr.ino, fh, 0, b"latest").await.unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        hub.set_batch_barrier(barrier.clone());
+        vfs.release(fh).await.unwrap();
+        // Wait until batch_operations has cloned the barrier; only this
+        // request stays parked. The staging upload has already completed.
+        assert!(eventually(|| Arc::strong_count(&barrier) == 3).await);
+        hub.set_batch_barrier(Arc::new(tokio::sync::Barrier::new(1)));
+        assert_eq!(vfs.pending_uploads().dirty_files, 1);
+        let rename = vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false);
+        let unrelated = vfs.rename(ROOT_INODE, "oldest", ROOT_INODE, "other", false);
+        let (result, ()) = tokio::join!(biased; tokio::time::timeout(Duration::from_secs(5), rename), async {
+            tokio::time::timeout(Duration::from_secs(3), unrelated).await.unwrap().unwrap();
+            barrier.wait().await;
+        });
+        result.unwrap().unwrap();
+    });
+    vfs.shutdown();
+    assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+    rt.block_on(async {
+        assert_remote_bytes(&hub, &xet, "new", b"latest").await;
+        assert_remote_bytes(&hub, &xet, "other", b"keep").await;
+        assert!(hub.head_file("old").await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn flush_rename_rejected_upload_or_commit_remains_retryable() {
+    for fail_upload in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        hub.reflect_commits(xet.clone());
+        hub.add_file("old", 4, Some("original"), None);
+        xet.add_file("original", b"v100");
+        let (rt, vfs) = vfs_advanced(&hub, &xet);
+        rt.block_on(async {
+            let ino = vfs.lookup(ROOT_INODE, "old").await.unwrap().ino;
+            let fh = vfs.open(ino, true, true, None).await.unwrap();
+            write_blocking(&vfs, ino, fh, 0, b"latest").await.unwrap();
+            let gate = xet.install_upload_gate();
+            if fail_upload {
+                xet.fail_upload();
+            } else {
+                hub.fail_next_batch(1);
+            }
+            vfs.release(fh).await.unwrap();
+            rename_during_upload(&vfs, gate, "old", "new").await;
+            assert!(eventually(|| vfs.take_flush_error(ino).is_some()).await);
+            assert!(vfs.is_dirty(ino));
+            assert_remote_bytes(&hub, &xet, "old", b"v100").await;
+            assert_eq!(vfs.requeue_dirty(), 1);
+            assert!(eventually(|| !vfs.is_dirty(ino)).await);
+            assert_remote_bytes(&hub, &xet, "new", b"latest").await;
+            assert!(hub.head_file("old").await.unwrap().is_none());
+            vfs.unlink(ROOT_INODE, "new").await.unwrap();
+        });
+        vfs.shutdown();
+        assert_eq!(vfs.pending_uploads(), PendingUploads::default());
+        assert!(rt.block_on(hub.head_file("new")).unwrap().is_none());
+    }
+}
+
+#[test]
+fn flush_rename_already_moving_subtree_waits_before_snapshot() {
+    for cancel in [false, true] {
+        let hub = MockHub::new();
+        let xet = MockXet::new();
+        hub.reflect_commits(xet.clone());
+        hub.add_file("old/keep", 4, Some("other"), None);
+        xet.add_file("other", b"keep");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let opts = TestOpts {
+            advanced_writes: true,
+            ..Default::default()
+        };
+        let vfs = make_test_vfs(hub.clone(), xet.clone(), opts, &rt);
+        rt.block_on(async {
+            let dir = vfs.lookup(ROOT_INODE, "old").await.unwrap();
+            let (attr, fh) = vfs.create(dir.ino, "note", 0o644, 0, 0, None).await.unwrap();
+            vfs.write(attr.ino, fh, 0, b"latest").unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            hub.set_batch_barrier(barrier.clone());
+            let mut rename = Box::pin(vfs.rename(ROOT_INODE, "old", ROOT_INODE, "new", false));
+            assert!(futures::poll!(rename.as_mut()).is_pending());
+            hub.set_batch_barrier(Arc::new(tokio::sync::Barrier::new(1)));
+            vfs.release(fh).await.unwrap();
+            // Virtual time: let the background debounce expire while the
+            // rename is parked at the Hub. Its dirty child must not commit yet.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(vfs.is_dirty(attr.ino));
+            let (present, absent) = if cancel {
+                drop(rename);
+                ("old/note", "new/note")
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                    .await
+                    .unwrap();
+                rename.await.unwrap();
+                ("new/note", "old/note")
+            };
+            assert!(eventually(|| !vfs.is_dirty(attr.ino)).await);
+            assert_remote_bytes(&hub, &xet, present, b"latest").await;
+            assert!(hub.head_file(absent).await.unwrap().is_none());
+        });
+    }
+}
+
 /// Regression test for the flush ↔ unlink race that produced
 /// "No such file or directory" / "failed to fill whole buffer" errors in
 /// xfstests CI.
@@ -4992,6 +5262,7 @@ fn flush_skips_hub_commit_when_hash_unchanged() {
 fn flush_unlink_race_serializes_via_staging_lock() {
     let hub = MockHub::new();
     let xet = MockXet::new();
+    hub.reflect_commits(xet.clone());
     let (rt, vfs) = vfs_advanced(&hub, &xet);
 
     rt.block_on(async {
@@ -5008,25 +5279,14 @@ fn flush_unlink_race_serializes_via_staging_lock() {
         gate.entered.notified().await;
         assert_eq!(xet.uploads_inflight.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Issue a concurrent unlink. With the fix it blocks on
-        // `staging.drop_locked` (same per-inode lock). Without the fix it
-        // would unlink the staging file immediately and the upload below
-        // would fail with ENOENT or short read.
-        let vfs_clone = vfs.clone();
-        let unlink_task = tokio::spawn(async move { vfs_clone.unlink(ROOT_INODE, "racy.txt").await });
-
-        // Give the unlink a chance to reach `drop_locked`. If the lock
-        // weren't held it would have completed by now.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!unlink_task.is_finished(), "unlink must wait for in-flight upload");
-
-        // Release the upload. flush completes, drops the lock, unlink
-        // proceeds to remove the staging file.
+        let unlink = vfs.unlink(ROOT_INODE, "racy.txt");
+        tokio::pin!(unlink);
+        assert!(futures::poll!(unlink.as_mut()).is_pending());
         gate.release.notify_one();
-        unlink_task.await.unwrap().unwrap();
-
-        // Wait for the flush_batch to finish (post-upload commit + GC).
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), unlink)
+            .await
+            .unwrap()
+            .unwrap();
 
         // The upload must have succeeded — no flush error recorded for ino.
         assert!(
@@ -5045,6 +5305,7 @@ fn flush_unlink_race_serializes_via_staging_lock() {
     });
 
     vfs.shutdown();
+    assert!(rt.block_on(hub.head_file("racy.txt")).unwrap().is_none());
 }
 
 /// In a batch with mixed changed/unchanged files, only changed files

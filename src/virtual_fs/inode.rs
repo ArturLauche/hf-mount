@@ -239,6 +239,12 @@ impl InodeEntry {
         self.children_loaded_at.is_some()
     }
 
+    /// A first Hub commit can succeed while a new write keeps the file
+    /// dirty. Its hash cannot replace local metadata, but the path exists.
+    pub(super) fn has_remote_file(&self) -> bool {
+        self.xet_hash.is_some() || (self.is_dirty() && self.recent_commits.is_some())
+    }
+
     /// Mark the inode as dirty, incrementing the generation counter.
     pub fn set_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.saturating_add(1);
@@ -332,6 +338,9 @@ pub struct InodeTable {
     /// while the table holds the old one, so they must leave both paths
     /// alone until the local move (`is_held_locally`, `in_rename`).
     renames: Vec<(String, String)>,
+    /// The single flush worker owns these names until the Hub answers.
+    pub(super) flushing: HashSet<u64>,
+    pub(super) names_changed: Arc<tokio::sync::Notify>,
     /// A mutable-ref listing installed since a pinned poll needs another
     /// reconcile even if the next probe returns the same commit.
     pub(super) listing_generation: u64,
@@ -356,6 +365,8 @@ impl InodeTable {
             touch_counter: AtomicU64::new(0),
             touch_enabled: AtomicBool::new(track_touches),
             renames: Vec::new(),
+            flushing: HashSet::new(),
+            names_changed: Arc::default(),
             listing_generation: 0,
         };
 
@@ -837,7 +848,33 @@ impl InodeTable {
     pub fn remove_rename(&mut self, old_path: &str, new_path: &str) {
         if let Some(pos) = self.renames.iter().position(|(o, n)| o == old_path && n == new_path) {
             self.renames.swap_remove(pos);
+            self.names_changed.notify_waiters();
         }
+    }
+
+    pub(super) fn overlaps_rename(&self, batch: &HashSet<u64>) -> bool {
+        !self.renames.is_empty()
+            && batch
+                .iter()
+                .any(|&ino| self.get(ino).is_some_and(|e| self.in_rename(&e.full_path)))
+    }
+
+    /// A file rename (including replacement) only checks its own inode.
+    /// For directories inspect the batch, not the whole subtree.
+    pub(super) fn in_flush(&self, parent: u64, name: &str) -> bool {
+        if self.flushing.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.lookup_child(parent, name) else {
+            return false;
+        };
+        self.flushing.contains(&entry.inode)
+            || (entry.kind == InodeKind::Directory
+                && self.flushing.iter().any(|&ino| {
+                    self.get(ino).is_some_and(|child| {
+                        crate::hub_api::strict_descendant_rel(&child.full_path, &entry.full_path).is_some()
+                    })
+                }))
     }
 
     /// Whether `path` is, or is under, the old or new path of a rename in flight.

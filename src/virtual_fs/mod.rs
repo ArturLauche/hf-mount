@@ -162,7 +162,7 @@ pub struct VfsConfig {
 ///   staging.lock(ino)           (tokio::sync::Mutex, per-inode — also
 ///                                serializes streaming writer creation,
 ///                                streaming commits (flush/link/release),
-///                                and streaming-mode unlink)
+///                                and non-overlay unlink)
 ///     → inode_table             (RwLock, read or write)
 ///         → open_files          (RwLock, read only — via has_open_handles)
 ///         → negative_cache      (RwLock, write — in poll_remote_changes)
@@ -3140,10 +3140,10 @@ impl VirtualFs {
         // Lock-then-revalidate loop: a concurrent rename can replace
         // `parent/name` with a different inode between the lookup and the
         // lock acquisition, and holding the OLD inode's lock would leave the
-        // replacement unserialized. Advanced mode takes no lock, so it skips
-        // the pre-lookup and never retries.
+        // replacement unserialized. Advanced writes take the same lock
+        // to exclude new snapshots and wait for an outstanding Hub commit.
         let (ino, full_path, needs_remote_delete, dirty, commit_guard) = loop {
-            let (locked_ino, commit_guard) = if !self.advanced_writes {
+            let (locked_ino, commit_guard) = if !self.overlay() {
                 let target_ino = {
                     let inodes = self.inode_table.read().expect("inodes poisoned");
                     match inodes.lookup_child(parent, name) {
@@ -3153,7 +3153,20 @@ impl VirtualFs {
                     }
                 };
                 let staging_mutex = self.staging.lock(target_ino);
-                (Some(target_ino), Some(staging_mutex.lock_owned().await))
+                let guard = staging_mutex.lock_owned().await;
+                let wait = self.flush_manager.as_ref().and_then(|_| {
+                    let table = self.inode_table.read().expect("inodes poisoned");
+                    table
+                        .flushing
+                        .contains(&target_ino)
+                        .then(|| table.names_changed.clone().notified_owned())
+                });
+                if let Some(wait) = wait {
+                    drop(guard);
+                    wait.await;
+                    continue;
+                }
+                (Some(target_ino), Some(guard))
             } else {
                 (None, None)
             };
@@ -3178,7 +3191,7 @@ impl VirtualFs {
             }
             // Remote delete only when last link is removed and file exists on the hub.
             // Skipped in overlay mode (writes never propagate to remote).
-            let needs_remote = !self.overlay() && entry.xet_hash.is_some() && entry.nlink <= 1;
+            let needs_remote = !self.overlay() && entry.has_remote_file() && entry.nlink <= 1;
             break (
                 entry.inode,
                 entry.full_path.to_string(),
@@ -3482,8 +3495,19 @@ impl VirtualFs {
             self.ensure_children_loaded(dst_ino).await?;
         }
 
-        // Phase 1: validate, mark the entries, collect everything we need
-        let info = self.rename_validate(parent, name, newparent, newname, no_replace)?;
+        // Phase 1: validate and reserve both names atomically with the
+        // flush snapshot. Re-read state after every wait: the Hub may have
+        // committed a first upload or rejected it, or a name changed owners.
+        let info = loop {
+            let wait = {
+                let mut inodes = self.inode_table.write().expect("inodes poisoned");
+                if !inodes.in_flush(parent, name) && !inodes.in_flush(newparent, newname) {
+                    break Self::rename_validate(&mut inodes, parent, name, newparent, newname, no_replace)?;
+                }
+                inodes.names_changed.clone().notified_owned()
+            };
+            wait.await;
+        };
         // Held until the entries are moved locally: see `InodeTable::renames`.
         let renaming = RenameMark {
             inode_table: self.inode_table.clone(),
@@ -3552,18 +3576,13 @@ impl VirtualFs {
 
     /// Phase 1: validate rename and register it as in flight, return all info needed for phases 2+3.
     fn rename_validate(
-        &self,
+        inodes: &mut InodeTable,
         parent: u64,
         name: &str,
         newparent: u64,
         newname: &str,
         no_replace: bool,
     ) -> VirtualFsResult<RenameInfo> {
-        // A write lock, so that the rename is registered (`InodeTable::renames`)
-        // in the same critical section as the validation: no remote deletion
-        // can drop an entry in between.
-        let mut inodes = self.inode_table.write().expect("inodes poisoned");
-
         let src = inodes.lookup_child(parent, name).ok_or(libc::ENOENT)?;
 
         // Destination parent must exist
@@ -3806,8 +3825,8 @@ impl VirtualFs {
         // Dirty file with a remote presence: record old path for deletion at flush time.
         if info.is_dirty
             && info.kind == InodeKind::File
-            && info.xet_hash.is_some()
             && let Some(entry) = inodes.get_mut(info.ino)
+            && entry.has_remote_file()
         {
             entry.pending_deletes.push(info.old_path.clone());
         }
@@ -3822,7 +3841,7 @@ impl VirtualFs {
                 for child_ref in children {
                     if let Some(child) = inodes.get(child_ref.ino) {
                         match child.kind {
-                            InodeKind::File if child.is_dirty() && child.xet_hash.is_some() => {
+                            InodeKind::File if child.is_dirty() && child.has_remote_file() => {
                                 let old_path = child.full_path.to_string();
                                 if let Some(child_mut) = inodes.get_mut(child_ref.ino) {
                                     child_mut.pending_deletes.push(old_path);
