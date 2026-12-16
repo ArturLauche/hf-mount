@@ -88,7 +88,14 @@ export function DrivesPage({ draft, onNew, onClose }: {
       setRowBusy(target, "mounting");
       try {
         const spec = await api.validateSpec(req.spec);
-        if (existing?.mount?.state === "failed") await api.dismissMount(target);
+        if (existing?.mount?.state === "failed") {
+          try {
+            await api.dismissMount(target);
+          } catch (e) {
+            // An idle supervisor can exit before the failed row is retried.
+            if (errorInfo(e).code !== "not_mounted") throw e;
+          }
+        }
         const mount = await api.startMount(spec, existing?.profile?.use_stored_token ?? true);
         const stamp = new Date().toISOString();
         if (existing?.profile) {
@@ -303,7 +310,7 @@ export function DrivesPage({ draft, onNew, onClose }: {
             driverInstalled={!!driverInstalled}
             loading={loading}
             reconnectOnStart={settings?.reconnect_on_start}
-            notice={statusNotice ?? setup ?? profileNotice}
+            notice={<>{statusNotice}{setup}{profileNotice}</>}
             onRefresh={() => void refresh()}
             onSubmit={(req) => doMount(req)}
             onSignIn={setAccount}

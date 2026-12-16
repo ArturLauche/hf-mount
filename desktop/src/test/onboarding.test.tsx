@@ -79,6 +79,39 @@ describe("setting up a drive", () => {
     expect(screen.getByLabelText("Repository")).toHaveValue("org/demo");
   });
 
+  it("pins a suggested letter across sign-in and warns instead of switching when it is taken", async () => {
+    const user = userEvent.setup();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    async function refreshLetters(letters: string[]) {
+      status.free_letters = letters;
+      for (const state of ["hidden", "visible"] as const) {
+        visibility.mockReturnValue(state);
+        await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      }
+    }
+
+    status.free_letters = ["X:", "Y:"];
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /gpt2/ }));
+    expect(await screen.findByLabelText("Drive letter")).toHaveValue("Y:");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await refreshLetters(["X:", "Y:", "Z:"]);
+    await user.type(screen.getByLabelText("Access token"), "hf_synthetic_fixture_only{Enter}");
+    expect(await screen.findByLabelText("Drive letter")).toHaveValue("Y:");
+    expect(screen.getByRole("option", { name: "Z:" })).toBeInTheDocument();
+
+    await refreshLetters(["X:", "Z:"]);
+    expect(screen.getByLabelText("Drive letter")).toHaveValue("Y:");
+    expect(screen.getByRole("alert")).toHaveTextContent("Y: is now in use");
+    expect(screen.getByRole("button", { name: "Mount as Y:" })).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(api.startMount).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByLabelText("Drive letter"), "X:");
+    await refreshLetters(["X:", "Y:", "Z:"]);
+    await user.click(screen.getByRole("button", { name: "Mount as X:" }));
+    expect(api.startMount).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: "X:" }), true);
+  });
+
   it("keeps an explicit letter when a profile retry changes the available choices", async () => {
     const user = userEvent.setup();
     vi.mocked(api.profiles).mockRejectedValueOnce({ code: "internal", message: "Saved drives unavailable" });
@@ -101,6 +134,28 @@ describe("setting up a drive", () => {
     expect(api.startMount).toHaveBeenCalledTimes(1);
     await user.selectOptions(dialog.getByLabelText("Drive letter"), "Z:");
     expect(dialog.getByRole("button", { name: "Mount as Z:" })).toBeEnabled();
+  });
+
+  it("keeps each setup action available alongside drive status and profile errors", async () => {
+    const user = userEvent.setup();
+    status.driver.installed = false;
+    status.status_error = { code: "host_unavailable", message: "Host unavailable" };
+    vi.mocked(api.profiles).mockRejectedValueOnce({ code: "internal", message: "Could not read profiles" });
+    render(<App />);
+    await screen.findByText("Could not load saved drives");
+    await user.click(screen.getByRole("button", { name: "New drive" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const retry = (name: string) => within(dialog.getByRole("region", { name })).getByRole("button", { name: "Retry" });
+    expect(dialog.getByRole("button", { name: "Mount as Z:" })).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "Install WinFsp" }));
+    expect(api.installDriver).toHaveBeenCalledTimes(1);
+    expect(dialog.queryByText("Install WinFsp to create drives")).toBeNull();
+    await user.click(retry("Could not load saved drives"));
+    expect(api.profiles).toHaveBeenCalledTimes(2);
+    delete status.status_error;
+    await user.click(retry("Could not refresh drive status"));
+    expect(dialog.queryByText("Could not refresh drive status")).toBeNull();
+    expect(api.startMount).not.toHaveBeenCalled();
   });
 
   it("keeps the sample through a cancelled WinFsp installer and waits for the refreshed status", async () => {
@@ -237,6 +292,32 @@ describe("setting up a drive", () => {
     await act(async () => dismiss.resolve());
     expect(api.startMount).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("article")).toHaveTextContent("Mounted");
+  });
+
+  it("retries the original unsaved spec exactly once if the host forgot the failure", async () => {
+    const user = userEvent.setup();
+    const spec = { ...mounted.spec, revision: "release", subfolder: "weights" };
+    status.mounts = [{ ...mounted, spec, state: "failed", error: { code: "network", message: "Offline" } }];
+    vi.spyOn(api, "dismissMount").mockRejectedValueOnce({ code: "not_mounted", message: "No record" });
+    render(<App />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    status.mounts = [];
+    await user.click(retry);
+    expect(api.dismissMount).toHaveBeenCalledExactlyOnceWith("Z:");
+    expect(api.startMount).toHaveBeenCalledExactlyOnceWith(spec, true);
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(screen.getByRole("article")).toHaveTextContent("Mounted");
+  });
+
+  it("stops and reports a real dismissal error without starting the mount", async () => {
+    const user = userEvent.setup();
+    status.mounts = [{ ...mounted, state: "failed", error: { code: "network", message: "Offline" } }];
+    vi.spyOn(api, "dismissMount").mockRejectedValueOnce({ code: "host_unavailable", message: "Service stopped" });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Service stopped.")).toBeInTheDocument();
+    expect(api.startMount).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
   });
 
   it("never confirms a failed profile save", async () => {

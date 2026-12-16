@@ -62,8 +62,10 @@ function DriveForm({
   const [idText, setIdText] = useState(initial?.id ?? "");
   const [revision, setRevision] = useState("");
   const [subfolder, setSubfolder] = useState("");
-  const [choice, setChoice] = useState<string | null>(null);
-  const target = choice ?? (loading ? "" : defaultLetter(freeLetters, profiles));
+  const suggestion = loading ? "" : defaultLetter(freeLetters, profiles);
+  const [target, setTarget] = useState(suggestion);
+  // Fill an initially empty draft once; polling must not change its destination.
+  if (!target && suggestion) setTarget(suggestion);
   const available = !!target && freeLetters.includes(target);
   const [signIn, setSignIn] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
@@ -149,7 +151,6 @@ function DriveForm({
       target,
       read_only: !isBucket || !writable,
     };
-    setChoice(target);
     setSubmitting(true);
     setError(null);
     try {
@@ -294,11 +295,11 @@ function DriveForm({
                 id="nd-letter"
                 value={target}
                 onChange={(v) => {
-                  setChoice(v);
+                  setTarget(v);
                   if (error && errorAction(error) === "pick_letter") setError(null);
                 }}
                 disabled={loading || freeLetters.length === 0 || submitting}
-                options={loading && !choice
+                options={loading && !target
                   ? [{ value: "", label: "Checking…", disabled: true }]
                   : letterOptions.length ? letterOptions : [{ value: "", label: "None free", disabled: true }]}
               />
