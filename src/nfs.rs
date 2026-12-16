@@ -121,19 +121,17 @@ impl NFSAdapter {
             let cached = {
                 let mut listings = self.directory_listings.lock().expect("directory listings poisoned");
                 prune_expired_listings(&mut listings, now);
-                let mut found = None;
-                if let Some(entries) = listings.get_mut(&dirid) {
-                    if let Some(entry) = entries
+                let entry = listings.get_mut(&dirid).and_then(|entries| {
+                    entries
                         .iter_mut()
                         .filter(|entry| entry.listing.positions.contains_key(&start_after))
                         .max_by_key(|entry| entry.used_at)
-                    {
-                        entry.used_at = now;
-                        let listing = entry.listing.clone();
-                        found = Some((listing.clone(), listing.skip_after(start_after)));
-                    }
-                }
-                found
+                });
+                entry.map(|entry| {
+                    entry.used_at = now;
+                    let listing = &entry.listing;
+                    (listing.clone(), listing.skip_after(start_after))
+                })
             };
             if let Some(found) = cached {
                 return Ok(found);
