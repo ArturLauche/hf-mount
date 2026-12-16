@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { Button, cn } from "./primitives";
 
-export function Dialog({ open, onOpenChange, title, description, children, footer, width = 520 }: {
+export function Dialog({ open, onOpenChange, title, description, children, footer, width = 520, closeDisabled }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -12,6 +12,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
   children: ReactNode;
   footer?: ReactNode;
   width?: number;
+  closeDisabled?: boolean;
 }) {
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
@@ -20,11 +21,11 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
         <RadixDialog.Content
           style={{ maxWidth: width }}
           className={cn(
-            "anim-pop fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100vh-48px)] w-[calc(100vw-48px)] -translate-x-1/2 -translate-y-1/2 flex-col",
+            "anim-pop fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100vh-48px)] short-window:max-h-[calc(100vh-24px)] w-[calc(100vw-48px)] -translate-x-1/2 -translate-y-1/2 flex-col",
             "rounded-[var(--radius-dialog)] border border-border bg-surface shadow-[var(--shadow-pop)] outline-none",
           )}
         >
-          <div className="flex items-start justify-between gap-4 px-6 pt-5">
+          <div className="flex shrink-0 items-start justify-between gap-4 px-6 pt-5 short-window:pt-3">
             <div className="min-w-0">
               <RadixDialog.Title className="text-[17px] font-semibold tracking-[-0.01em] text-fg">{title}</RadixDialog.Title>
               {description ? (
@@ -36,6 +37,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
             <RadixDialog.Close asChild>
               <button
                 type="button"
+                disabled={closeDisabled}
                 aria-label="Close"
                 className="-mr-2 grid size-8 place-items-center rounded-[10px] text-fg-3 transition-colors hover:bg-surface-2 hover:text-fg"
               >
@@ -43,8 +45,8 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
               </button>
             </RadixDialog.Close>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-2 pt-4">{children}</div>
-          {footer && <div className="flex items-center justify-end gap-2 px-6 pb-5 pt-3">{footer}</div>}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-2 pt-4 short-window:pt-3">{children}</div>
+          {footer && <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-6 pb-4 pt-3 short-window:py-2.5">{footer}</div>}
         </RadixDialog.Content>
       </RadixDialog.Portal>
     </RadixDialog.Root>

@@ -14,6 +14,8 @@ import {
   Trash2,
   UploadCloud,
 } from "lucide-react";
+import { memo } from "react";
+import { sameSnapshot } from "../lib/snapshot";
 import type { DriveRow } from "../lib/drives";
 import { errorTitle, sentence } from "../lib/errors";
 import { useRelativeTime } from "../hooks/useRelativeTime";
@@ -133,7 +135,7 @@ function Meta({ row }: { row: DriveRow }) {
   );
 }
 
-export function DriveCard({ row, busy, letterBusy, actions }: {
+export const DriveCard = memo(function DriveCard({ row, busy, letterBusy, actions }: {
   row: DriveRow;
   busy: Busy;
   letterBusy: boolean;
@@ -213,7 +215,7 @@ export function DriveCard({ row, busy, letterBusy, actions }: {
             {m.error.hint && <p className="mt-0.5 text-fg-3">{sentence(m.error.hint)}</p>}
           </div>
           <div className="flex shrink-0 gap-1.5 self-center">
-            <Button size="sm" variant="ghost" onClick={() => actions.dismiss(row)}>
+            <Button size="sm" variant="ghost" onClick={() => actions.dismiss(row)} disabled={transitioning}>
               Dismiss
             </Button>
             <Button size="sm" icon={<RotateCw className="size-3.5" />} onClick={() => actions.mount(row)} loading={busy === "mounting"}>
@@ -224,7 +226,7 @@ export function DriveCard({ row, busy, letterBusy, actions }: {
       )}
     </article>
   );
-}
+}, (a, b) => a.actions === b.actions && a.busy === b.busy && a.letterBusy === b.letterBusy && sameSnapshot(a.row, b.row));
 
 function RowMenu({ row, actions, disabled }: { row: DriveRow; actions: DriveActions; disabled: boolean }) {
   const m = row.mount;

@@ -2,6 +2,12 @@
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
+@custom-variant short-window {
+  @media (max-height: 650px) and (min-width: 640px) {
+    @slot;
+  }
+}
+
 /*
  * Design tokens. Near-monochrome warm neutrals; semantic colours are muted
  * and only used for state. Light and dark are tuned separately (dark is not
@@ -17,22 +23,22 @@
   --border-strong: #d2cec7;
   --text: #1a1917;
   --text-2: #5b5853;
-  --text-3: #8f8b84;
+  --text-3: #6b6761;
   --accent: #1a1917;
   --accent-hover: #34322e;
   --accent-fg: #fbfaf8;
-  --ring: rgb(26 25 23 / 0.28);
+  --ring: rgb(26 25 23 / 0.6);
   --ring-soft: rgb(26 25 23 / 0.09);
   --raised: #ffffff;
   --shadow-card: 0 1px 2px rgb(26 25 23 / 0.04), 0 1px 1px rgb(26 25 23 / 0.02);
   --shadow-pop: 0 12px 32px -8px rgb(26 25 23 / 0.18), 0 2px 6px rgb(26 25 23 / 0.06);
   --overlay: rgb(26 25 23 / 0.28);
 
-  --ok: #3d7a55;
+  --ok: #326b49;
   --ok-soft: #e8f1eb;
-  --warn: #9a6a14;
+  --warn: #81570c;
   --warn-soft: #f7efdf;
-  --danger: #a8423a;
+  --danger: #9d3933;
   --danger-soft: #f7e7e5;
 }
 
@@ -47,11 +53,11 @@
     --border-strong: #3a3935;
     --text: #f2f1ee;
     --text-2: #a6a29b;
-    --text-3: #75716a;
+    --text-3: #98948d;
     --accent: #f2f1ee;
     --accent-hover: #ffffff;
     --accent-fg: #121211;
-    --ring: rgb(242 241 238 / 0.32);
+    --ring: rgb(242 241 238 / 0.66);
     --ring-soft: rgb(242 241 238 / 0.1);
     --raised: #2c2c29;
     --shadow-card: 0 0 0 1px rgb(0 0 0 / 0.2);
@@ -77,11 +83,11 @@
   --border-strong: #3a3935;
   --text: #f2f1ee;
   --text-2: #a6a29b;
-  --text-3: #75716a;
+  --text-3: #98948d;
   --accent: #f2f1ee;
   --accent-hover: #ffffff;
   --accent-fg: #121211;
-  --ring: rgb(242 241 238 / 0.32);
+  --ring: rgb(242 241 238 / 0.66);
   --ring-soft: rgb(242 241 238 / 0.1);
   --raised: #2c2c29;
   --shadow-card: 0 0 0 1px rgb(0 0 0 / 0.2);

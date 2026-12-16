@@ -1,13 +1,12 @@
-import { HardDrive, Plus, Sparkles } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import type { Page } from "../App";
+import { ArrowRight, Database, HardDrive, Box, Plus } from "lucide-react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { Banner, PageHeader } from "../components/common";
 import { DriveCard, type Busy, type DriveActions } from "../components/DriveCard";
 import type { MountRequest, NewDriveInitial } from "../components/NewDriveDialog";
 import { ConfirmDialog, useToast } from "../components/ui/overlay";
 import { Button, Card, Kbd, Spinner } from "../components/ui/primitives";
 import { api, errorInfo } from "../lib/api";
-import { buildRows, letterTaken, newProfileId, type DriveRow } from "../lib/drives";
+import { buildRows, defaultLetter, letterTaken, newProfileId, type DriveRow } from "../lib/drives";
 import { errorTitle, sentence } from "../lib/errors";
 import { copyText, openUrl, WINFSP_URL } from "../lib/native";
 import { displayName, hubUrl } from "../lib/source";
@@ -19,28 +18,31 @@ import { plural } from "../lib/format";
 
 const NewDriveDialog = lazy(() => import("../components/NewDriveDialog").then((m) => ({ default: m.NewDriveDialog })));
 
-const SUGGESTIONS: NewDriveInitial[] = [
+const SUGGESTIONS = [
   { source_type: "model", id: "openai-community/gpt2" },
   { source_type: "dataset", id: "HuggingFaceFW/fineweb-edu" },
-];
+] as const;
 
-export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: number; onNavigate: (p: Page) => void }) {
-  const { overview, overviewError, profiles, setProfiles, refresh, account } = useApp();
+export function DrivesPage({ draft, onNew, onClose }: {
+  draft: NewDriveInitial | null;
+  onNew: (initial?: NewDriveInitial) => void;
+  onClose: () => void;
+}) {
+  const { overview, overviewError, profiles, profileStatus, refreshProfiles, setProfiles, refresh, account, setAccount, settings } = useApp();
   const toast = useToast();
   const guard = useGuard();
   const [busy, setBusy] = useState<Record<string, Busy>>({});
-  const [dialog, setDialog] = useState<{ open: boolean; initial?: NewDriveInitial }>({ open: false });
   const [forceAsk, setForceAsk] = useState<{ row: DriveRow; message: string } | null>(null);
   const [forgetAsk, setForgetAsk] = useState<DriveRow | null>(null);
   const [installing, setInstalling] = useState(false);
-
-  useEffect(() => {
-    if (newDriveRequest > 0) setDialog({ open: true });
-  }, [newDriveRequest]);
+  const [installMessage, setInstallMessage] = useState<string | null>(null);
 
   const rows = useMemo(() => buildRows(overview?.mounts ?? [], profiles), [overview, profiles]);
   const free = overview?.free_letters ?? [];
-  const driverInstalled = overview?.driver.installed ?? true;
+  const loading = (!overview && !overviewError) || profileStatus === "loading";
+  const firstDrive = !!overview && !overviewError && !overview.foreground_unavailable && profileStatus === "ready" && rows.length === 0;
+  const driverInstalled = overview?.driver.installed;
+  const bundled = overview?.driver.bundled_installer;
 
   const setRowBusy = (target: string, b: Busy) => setBusy((all) => ({ ...all, [target]: b }));
 
@@ -48,45 +50,51 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
     async (p: Profile) => {
       try {
         setProfiles(await api.saveProfile(p));
+        return true;
       } catch (e) {
         toast({ tone: "error", title: "Could not save the drive", body: errorInfo(e).message });
+        return false;
       }
     },
     [setProfiles, toast],
   );
 
   const installDriver = useCallback(async () => {
-    if (!overview?.driver.bundled_installer) {
-      await openUrl(WINFSP_URL);
-      return;
-    }
+    if (installing) return;
     setInstalling(true);
+    setInstallMessage(null);
     try {
+      if (!bundled) {
+        await openUrl(WINFSP_URL);
+        return;
+      }
       await api.installDriver();
-      toast({ tone: "info", title: "WinFsp installer finished", body: "hf-mount checks the driver again automatically." });
       await refresh();
+      setInstallMessage("The installer finished. If WinFsp is still missing, Windows may need a restart.");
     } catch (e) {
       const info = errorInfo(e);
-      toast({ tone: "error", title: errorTitle(info), body: info.message });
+      if (driverInstalled) toast({ tone: "error", title: errorTitle(info), body: info.message });
+      else setInstallMessage(sentence(info.message));
     } finally {
       setInstalling(false);
     }
-  }, [overview, refresh, toast]);
+  }, [bundled, driverInstalled, installing, refresh, toast]);
 
   const reportUnmount = useUnmountReport();
 
   const doMount = useCallback(
-    async (req: MountRequest, existing?: Profile): Promise<MountInfo> => {
+    async (req: MountRequest, existing?: DriveRow): Promise<MountInfo> => {
       const target = req.spec.target;
       setRowBusy(target, "mounting");
       try {
         const spec = await api.validateSpec(req.spec);
-        const mount = await api.startMount(spec, existing?.use_stored_token ?? true);
+        if (existing?.mount?.state === "failed") await api.dismissMount(target);
+        const mount = await api.startMount(spec, existing?.profile?.use_stored_token ?? true);
         const stamp = new Date().toISOString();
-        if (existing) {
+        if (existing?.profile) {
           // Only the time: the drive may have been edited while mounting.
           try {
-            setProfiles(await api.markProfileMounted(existing.id));
+            setProfiles(await api.markProfileMounted(existing.profile.id));
           } catch (e) {
             toast({ tone: "error", title: "Could not save the drive", body: errorInfo(e).message });
           }
@@ -138,13 +146,12 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
     [refresh, reportUnmount, toast],
   );
 
-  const actions: DriveActions = {
+  const actions = useMemo<DriveActions>(() => ({
     open: (row) => guard(api.openDrive(row.target), "Could not open Explorer"),
     mount: (row) => {
       const go = async () => {
-        if (row.mount?.state === "failed") await api.dismissMount(row.target).catch(() => {});
         try {
-          await doMount({ spec: row.spec, save: false, autoMount: false }, row.profile);
+          await doMount({ spec: row.spec, save: false, autoMount: false }, row);
         } catch (e) {
           const info = errorInfo(e);
           toast({ tone: "error", title: `${row.target}: ${errorTitle(info)}`, body: sentence(info.message) });
@@ -174,69 +181,69 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
         use_stored_token: true,
         created_at: new Date().toISOString(),
         last_mounted_at: row.mount?.mounted_at ?? null,
-      }).then(() => toast({ tone: "success", title: `Saved ${row.target}` })),
+      }).then((saved) => { if (saved) toast({ tone: "success", title: `Saved ${row.target}` }); }),
     forget: (row) => setForgetAsk(row),
     toggleAutoMount: (row) => row.profile && void persistProfile({ ...row.profile, auto_mount: !row.profile.auto_mount }),
-  };
+  }), [doMount, guard, persistProfile, refresh, toast, unmount]);
 
   const lost = overview?.lost;
   const mountedCount = rows.filter((r) => r.mount?.state === "mounted").length;
   const savedOnly = rows.filter((r) => !r.mount).length;
 
+  const statusNotice = overviewError ? (
+    <Banner tone="danger" title="Could not refresh drive status" actions={<Button size="sm" onClick={() => void refresh()}>Retry</Button>}>
+      {sentence(overviewError.message)}
+    </Banner>
+  ) : !overview ? (
+    <div role="status" className="flex items-center gap-2 text-[13px] text-fg-2"><Spinner /> Checking available drives…</div>
+  ) : null;
+  const profileNotice = typeof profileStatus === "object" ? (
+    <Banner tone="warn" title="Could not load saved drives" actions={<Button size="sm" onClick={() => void refreshProfiles()}>Retry</Button>}>
+      {sentence(profileStatus.message)} Check the drive letter before mounting.
+    </Banner>
+  ) : null;
+  const setup = driverInstalled === false ? (
+    <Banner
+      tone="warn"
+      title="Install WinFsp to create drives"
+      actions={
+        <>
+          <Button size="sm" variant="ghost" onClick={() => { setInstallMessage(null); void refresh(); }} disabled={installing}>Check again</Button>
+          <Button size="sm" variant="primary" onClick={() => void installDriver()} loading={installing}>
+            {installing ? (bundled ? "Installing…" : "Opening…") : bundled ? "Install WinFsp" : "Get WinFsp"}
+          </Button>
+        </>
+      }
+    >
+      This Windows driver lets Explorer show your drives. Approve the installer once as administrator.
+      {installMessage && <span role="alert" className="mt-1 block font-medium text-fg">{installMessage}</span>}
+      {overview?.driver.error && <span className="mt-1 block">{sentence(overview.driver.error)}</span>}
+    </Banner>
+  ) : null;
+
   return (
     <>
       <PageHeader
         title="Drives"
-        description={
-          rows.length > 0
-            ? [mountedCount > 0 && `${mountedCount} mounted`, savedOnly > 0 && `${savedOnly} saved`].filter(Boolean).join(" · ")
-            : "Hugging Face models, datasets and buckets as Windows drives."
-        }
-        actions={
-          <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setDialog({ open: true })} title="New drive (Ctrl+N)">
+        description={rows.length > 0
+          ? [mountedCount > 0 && `${mountedCount} mounted`, savedOnly > 0 && `${savedOnly} saved`].filter(Boolean).join(" · ")
+          : undefined}
+        actions={!firstDrive && (
+          <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => onNew()} title="New drive (Ctrl+N)">
             New drive
           </Button>
-        }
+        )}
       />
 
       <div className="flex flex-col gap-3">
-        {overviewError && (
-          <Banner
-            tone="danger"
-            title="Could not refresh drive status"
-            actions={
-              <Button size="sm" onClick={() => void refresh()}>
-                Retry
-              </Button>
-            }
-          >
-            {sentence(overviewError.message)}
-          </Banner>
-        )}
-
+        {statusNotice}
+        {profileNotice}
         {overview?.foreground_unavailable && !overviewError && (
           <Banner tone="warn" title="Some foreground drives are unavailable">
             One or more foreground mount hosts did not respond. Drives from other hosts are shown below.
           </Banner>
         )}
-
-        {overview && !overview.driver.installed && (
-          <Banner
-            tone="warn"
-            title="Install WinFsp to create drives"
-            actions={
-              <Button size="sm" variant="primary" onClick={() => void installDriver()} loading={installing}>
-                {overview.driver.bundled_installer ? "Install WinFsp" : "Get WinFsp"}
-              </Button>
-            }
-          >
-            hf-mount uses WinFsp, a free file system driver for Windows, to show repositories as drives. Installing it
-            asks for administrator approval once.
-            {overview.driver.error && (
-              <span className="mt-1 block text-fg-3">{sentence(overview.driver.error)}</span>
-            )}
-          </Banner>
-        )}
+        {setup}
 
         {overview?.elevated && (
           <Banner tone="warn" title="Running as administrator">
@@ -265,15 +272,13 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
           </Banner>
         )}
 
-        {!overview && !overviewError && (
-          <div className="flex items-center gap-2 py-10 text-[13px] text-fg-3" role="status">
-            <Spinner /> Loading drives…
+        {overview && profileStatus === "loading" && (
+          <div className="flex items-center gap-2 py-4 text-[13px] text-fg-2" role="status">
+            <Spinner /> Loading saved drives…
           </div>
         )}
 
-        {overview && !overviewError && !overview.foreground_unavailable && rows.length === 0 && (
-          <EmptyState onNew={(initial) => setDialog({ open: true, initial })} />
-        )}
+        {firstDrive && <EmptyState onNew={onNew} letter={defaultLetter(free, profiles)} ready={!!driverInstalled} />}
 
         {rows.length > 0 && (
           <div className="flex flex-col gap-2.5" role="list" aria-label="Drives">
@@ -286,25 +291,26 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
         )}
       </div>
 
-      {dialog.open && (
-        <Suspense fallback={null}>
+      <Suspense fallback={null}>
+        {draft && (
           <NewDriveDialog
             open
-            onOpenChange={(open) => setDialog((d) => ({ ...d, open }))}
-            initial={dialog.initial}
+            onOpenChange={(open) => !open && onClose()}
+            initial={draft}
             freeLetters={free}
             profiles={profiles}
             account={account}
-            driverInstalled={driverInstalled}
+            driverInstalled={!!driverInstalled}
+            loading={loading}
+            reconnectOnStart={settings?.reconnect_on_start}
+            notice={statusNotice ?? setup ?? profileNotice}
+            onRefresh={() => void refresh()}
             onSubmit={(req) => doMount(req)}
-            onSignIn={() => {
-              setDialog({ open: false });
-              onNavigate("account");
-            }}
+            onSignIn={setAccount}
             onInstallDriver={() => void installDriver()}
           />
-        </Suspense>
-      )}
+        )}
+      </Suspense>
 
       <ConfirmDialog
         open={!!forceAsk}
@@ -349,39 +355,51 @@ export function DrivesPage({ newDriveRequest, onNavigate }: { newDriveRequest: n
   );
 }
 
-function EmptyState({ onNew }: { onNew: (initial?: NewDriveInitial) => void }) {
+function EmptyState({ onNew, letter, ready }: {
+  onNew: (initial?: NewDriveInitial) => void;
+  letter: string;
+  ready: boolean;
+}) {
   return (
-    <Card className="flex flex-col items-center px-8 py-14 text-center">
-      <div className="grid size-14 place-items-center rounded-[18px] border border-border bg-surface-2">
-        <HardDrive className="size-6 text-fg-2" aria-hidden />
+    <Card>
+      <div className="flex items-start gap-5 p-7 max-[880px]:gap-4 max-[880px]:p-5">
+        <div className="grid size-14 shrink-0 place-items-center rounded-[14px] border border-dashed border-border-strong bg-surface-2" aria-hidden>
+          {letter ? <span className="font-mono text-lg font-semibold">{letter}</span> : <HardDrive className="size-5" />}
+        </div>
+        <div>
+          <h2 className="text-[18px] font-semibold tracking-[-0.015em]">Mount your first drive</h2>
+          <p className="mt-1 max-w-[52ch] text-[13.5px] leading-relaxed text-fg-2">
+            {letter
+              ? <>Choose a Hugging Face repository or bucket to open in Explorer. Files download as you read them.</>
+              : "No drive letter is available. Disconnect an unused drive, then choose a letter."}
+          </p>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <Button variant={ready && letter ? "primary" : "secondary"} icon={<Plus className="size-4" />} onClick={() => onNew()}>
+              New drive
+            </Button>
+            <span className="text-[12px] text-fg-3"><Kbd>Ctrl</Kbd> <Kbd>N</Kbd></span>
+          </div>
+        </div>
       </div>
-      <h2 className="mt-5 text-[17px] font-semibold tracking-[-0.01em] text-fg">No drives yet</h2>
-      <p className="mt-1.5 max-w-[420px] text-[13.5px] leading-relaxed text-fg-2">
-        Mount a model, dataset or bucket from Hugging Face as a drive letter. Apps read files directly; only the parts
-        they read are downloaded.
-      </p>
-      <div className="mt-6 flex items-center gap-3">
-        <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => onNew()}>
-          New drive
-        </Button>
-        <span className="text-[12px] text-fg-3">
-          <Kbd>Ctrl</Kbd> <Kbd>N</Kbd>
-        </span>
-      </div>
-      <div className="mt-8 flex flex-wrap items-center justify-center gap-2 text-[12.5px] text-fg-3">
-        <Sparkles className="size-3.5" aria-hidden />
-        Try a public one:
-        {SUGGESTIONS.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => onNew(s)}
-            className="rounded-[8px] border border-border px-2 py-0.5 font-mono text-[12px] text-fg-2 transition-colors hover:border-border-strong hover:text-fg "
-          >
-            {s.id}
-          </button>
-        ))}
-      </div>
+      <section className="border-t border-border px-7 pb-4 pt-5 max-[880px]:px-5" aria-label="Public examples">
+        <h3 className="mb-2 text-[13px] font-medium text-fg-2">Try a public repository without signing in</h3>
+        {SUGGESTIONS.map((sample) => {
+          const Icon = sample.source_type === "model" ? Box : Database;
+          return (
+            <button
+              key={sample.id}
+              type="button"
+              onClick={() => onNew(sample)}
+              className="-mx-2 flex w-[calc(100%+1rem)] items-center gap-3 rounded-[10px] px-2 py-2.5 text-left hover:bg-surface-2"
+            >
+              <Icon className="size-4 shrink-0 text-fg-2" aria-hidden />
+              <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{sample.id}</span>
+              <span className="text-[12.5px] text-fg-3">{sample.source_type === "model" ? "Model" : "Dataset"}</span>
+              <ArrowRight className="size-4 shrink-0 text-fg-2" aria-hidden />
+            </button>
+          );
+        })}
+      </section>
     </Card>
   );
 }

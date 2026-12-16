@@ -31,16 +31,22 @@ and vice versa, and drives keep working after the window or the app closes.
 *The screenshots show the UI rendered in a browser with built-in sample data
 (note the "Preview data" badge); they are not screenshots of real mounts.*
 
+* **First run**: if WinFsp is missing, choose *Install WinFsp* to launch the
+  bundled installer, or *Get WinFsp* if your build does not include it. Use
+  *Check again* after installing it separately. The public examples fill in
+  a draft without signing in. Nothing mounts until you confirm.
 * **Drives**: every drive of your Windows session (from the app, the CLI or a
   `--foreground` console) and your saved drives. Open a drive in Explorer, copy
   its path, view it on Hugging Face, retry failed uploads, mount at startup,
   unmount. Failed mounts show the reason and what to do ("Sign-in needed",
   "Drive letter is in use", ...) with *Try again*.
 * **New drive** (`Ctrl+N`): choose Model, Dataset, Space or Bucket, type an id
-  or paste a `huggingface.co` link, pick a free letter (the highest free
-  letter is suggested), optionally a revision and a folder. Buckets can be
-  mounted read-write or read-only. *Save to my drives* keeps it in the list;
-  *Mount when hf-mount starts* reconnects it at startup.
+  or paste a `huggingface.co` link, then pick a free letter, revision and
+  folder. The suggested letter avoids saved drives when possible. If you
+  need to sign in, you can do it in the dialog without losing your choices;
+  confirm the mount afterwards. Buckets can be read-write or read-only.
+  *Save to my drives* keeps it in the list; *Mount when hf-mount starts*
+  also requires *Mount saved drives when hf-mount starts* in Settings.
 * **Activity**: mount, unmount, upload and error events, the service log
   (redacted), *Copy diagnostics* (a redacted report for bug reports) and the
   logs folder.

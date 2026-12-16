@@ -1,7 +1,8 @@
 import * as RadixTooltip from "@radix-ui/react-tooltip";
 import { Activity, EyeOff, HardDrive, LogOut, Power, Settings as SettingsIcon, UserRound, type LucideIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState, useTransition } from "react";
 import { BlockedUnmountDialog } from "./components/BlockedUnmountDialog";
+import type { NewDriveInitial } from "./components/NewDriveDialog";
 import { Logo } from "./components/common";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, ToastProvider, useToast } from "./components/ui/overlay";
 import { Badge, cn, Kbd, Tooltip } from "./components/ui/primitives";
@@ -37,16 +38,25 @@ export function App() {
 
 function Shell() {
   const [page, setPage] = useState<Page>("drives");
-  const [newDriveRequest, setNewDriveRequest] = useState(0);
+  const [draft, setDraft] = useState<NewDriveInitial | null>(null);
+  const [pending, navigate] = useTransition();
+  const go = useCallback((next: Page) => {
+    navigate(() => {
+      setDraft(null);
+      setPage(next);
+    });
+  }, [navigate]);
 
-  const requestNewDrive = useCallback(() => {
-    setPage("drives");
-    setNewDriveRequest((n) => n + 1);
-  }, []);
+  const requestNewDrive = useCallback((initial: NewDriveInitial = {}) => {
+    navigate(() => {
+      setPage("drives");
+      setDraft(initial);
+    });
+  }, [navigate]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || document.querySelector('[role="dialog"]')) return;
       if (e.key.toLowerCase() === "n") {
         e.preventDefault();
         requestNewDrive();
@@ -55,35 +65,36 @@ function Shell() {
       const nav = NAV.find((n) => n.key === e.key);
       if (nav) {
         e.preventDefault();
-        setPage(nav.page);
+        go(nav.page);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [requestNewDrive]);
+  }, [go, requestNewDrive]);
 
   // Tray menu and second-instance launches ask the window to show a page.
   useEffect(
     () =>
       onAppEvent<string>("navigate", (target) => {
+        if (document.querySelector('[role="dialog"]')) return;
         if (target === "new-drive") requestNewDrive();
-        else if (NAV.some((n) => n.page === target)) setPage(target as Page);
+        else if (NAV.some((n) => n.page === target)) go(target as Page);
       }),
-    [requestNewDrive],
+    [go, requestNewDrive],
   );
 
   return (
     <div className="flex h-full">
-      <Sidebar page={page} onNavigate={setPage} />
-      <main className="min-w-0 flex-1 overflow-y-auto" id="main">
-        <div key={page} className="anim-fade mx-auto w-full max-w-[920px] px-8 pb-16 pt-9 max-[720px]:px-5">
-          <Suspense fallback={<span role="status">Loading…</span>}>
-            {page === "drives" && <DrivesPage newDriveRequest={newDriveRequest} onNavigate={setPage} />}
+      <Sidebar page={page} onNavigate={go} />
+      <main className="min-w-0 flex-1 overflow-y-auto" id="main" aria-busy={pending}>
+        <Suspense fallback={<span role="status">Loading…</span>}>
+          <div key={page} className="anim-fade mx-auto w-full max-w-[920px] px-8 pb-16 pt-9 max-[880px]:px-5 max-[880px]:pt-5">
+            {page === "drives" && <DrivesPage draft={draft} onNew={requestNewDrive} onClose={() => setDraft(null)} />}
             {page === "activity" && <ActivityPage />}
             {page === "account" && <AccountPage />}
             {page === "settings" && <SettingsPage />}
-          </Suspense>
-        </div>
+          </div>
+        </Suspense>
       </main>
       <BlockedUnmountDialog />
     </div>
@@ -96,7 +107,7 @@ function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page) => vo
   const failed = overview?.mounts.filter((m) => m.state === "failed").length ?? 0;
 
   return (
-    <aside className="flex w-[232px] shrink-0 flex-col border-r border-border bg-bg px-3 pb-3 pt-4 max-[720px]:w-[68px]" aria-label="Sidebar">
+    <aside className="flex w-[232px] shrink-0 flex-col max-[880px]:w-[208px] border-r border-border bg-bg px-3 pb-3 pt-4 max-[720px]:w-[68px]" aria-label="Sidebar">
       <div className="flex items-center gap-2.5 px-2.5 pb-5">
         <Logo className="size-[26px] shrink-0" />
         <div className="min-w-0 max-[720px]:hidden">
@@ -113,6 +124,7 @@ function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page) => vo
               key={p}
               type="button"
               onClick={() => onNavigate(p)}
+              aria-label={label}
               aria-current={active ? "page" : undefined}
               title={`${label} (Ctrl+${key})`}
               className={cn(
@@ -144,19 +156,18 @@ function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (p: Page) => vo
           <button
             type="button"
             onClick={() => onNavigate("account")}
+            aria-label="Manage your account"
             className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[11px] px-2 py-1.5 text-left transition-colors hover:bg-surface-2"
           >
             <Avatar name={account?.account?.name ?? account?.stored_account ?? null} />
             <span className="min-w-0 max-[720px]:hidden">
               <span className="block truncate text-[13px] font-medium text-fg">
-                {account?.account?.name ?? account?.stored_account ?? "Not signed in"}
+                {account?.account?.name ?? account?.stored_account ?? (!account ? "Checking account…" : account.state === "signed_out" ? "Not signed in" : "Account")}
               </span>
               <span className="block truncate text-[11.5px] text-fg-3">
-                {account?.state === "signed_in"
-                  ? "Hugging Face"
-                  : account?.state === "invalid_token"
-                    ? "Token expired"
-                    : "Public repos only"}
+                {!account || account.state === "signed_in" ? "Hugging Face"
+                  : account.state === "invalid_token" ? "Token rejected"
+                  : account.state === "signed_out" ? "Public repos only" : "Not verified"}
               </span>
             </span>
           </button>
@@ -194,12 +205,12 @@ function EngineStatus() {
     text = `Running · pid ${overview.supervisor.pid}`;
   } else if (overview) {
     tone = "bg-fg-3";
-    text = "Idle · starts on first mount";
+    text = "Idle until first mount";
   }
   return (
     <div className="flex items-center gap-2 px-2.5 text-[12px] text-fg-3 max-[720px]:justify-center" role="status">
       <span className={cn("size-1.5 shrink-0 rounded-full", tone)} aria-hidden />
-      <span className="truncate max-[720px]:hidden">{text}</span>
+      <span className="leading-snug max-[720px]:sr-only">{text}</span>
     </div>
   );
 }

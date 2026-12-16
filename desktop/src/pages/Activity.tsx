@@ -1,10 +1,10 @@
 import { AlertTriangle, CheckCircle2, ClipboardCopy, FolderOpen, Info, RefreshCw, XCircle } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "../components/common";
 import { useToast } from "../components/ui/overlay";
 import { Button, Card, cn, Segmented, Spinner } from "../components/ui/primitives";
 import { api, errorInfo } from "../lib/api";
-import { clockTime } from "../lib/format";
+import { createClock } from "../lib/format";
 import { copyText } from "../lib/native";
 import type { ActivityEvent } from "../lib/types";
 import { useVisiblePolling } from "../hooks/useVisiblePolling";
@@ -86,7 +86,22 @@ export function ActivityPage() {
     }
   };
 
-  const shown = useMemo(() => (events ?? []).filter((e) => filter === "all" || e.level !== "info").reverse(), [events, filter]);
+  const clock = useMemo(createClock, []);
+  const shown = useMemo(() => {
+    // Native timestamps only have second precision. Count identical events
+    // before filtering so a rolling window reuses every surviving row.
+    const counts = new Map<string, number>();
+    const rows = [];
+    for (const event of events ?? []) {
+      const identity = `${event.time}:${event.level}:${event.target ?? ""}:${event.message}`;
+      const index = counts.get(identity) ?? 0;
+      counts.set(identity, index + 1);
+      if (filter === "all" || event.level !== "info") {
+        rows.push(<EventRow key={`${index}:${identity}`} {...event} clock={clock} />);
+      }
+    }
+    return rows.reverse();
+  }, [clock, events, filter]);
 
   return (
     <>
@@ -154,9 +169,7 @@ export function ActivityPage() {
             </div>
           ) : (
             <ol className="divide-y divide-border" aria-label="Events">
-              {shown.map((e, i) => (
-                <EventRow key={`${e.time}-${i}`} event={e} />
-              ))}
+              {shown}
             </ol>
           )}
         </Card>
@@ -206,7 +219,7 @@ const levelIcon = {
   error: <XCircle className="size-4 text-danger" aria-label="Error" />,
 };
 
-function EventRow({ event }: { event: ActivityEvent }) {
+const EventRow = memo(function EventRow({ clock, ...event }: ActivityEvent & { clock: (iso: string) => string }) {
   return (
     <li className="flex items-start gap-3 px-4 py-3">
       <span className="mt-0.5 shrink-0">{levelIcon[event.level]}</span>
@@ -221,8 +234,8 @@ function EventRow({ event }: { event: ActivityEvent }) {
         </span>
       )}
       <time dateTime={event.time} className="w-[72px] shrink-0 text-right text-[12px] tabular-nums text-fg-3">
-        {clockTime(event.time)}
+        {clock(event.time)}
       </time>
     </li>
   );
-}
+});

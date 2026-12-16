@@ -4,7 +4,7 @@ import { useVisiblePolling } from "../hooks/useVisiblePolling";
 import { onAppEvent } from "./native";
 import { sameSnapshot } from "./snapshot";
 import { api, errorInfo, isTauri } from "./api";
-import type { AccountStatus, AppInfo, ErrorInfo, Overview, Profile, Settings, Theme } from "./types";
+import type { AccountStatus, ErrorInfo, Overview, Profile, Settings, Theme } from "./types";
 
 interface AppState {
   overview: Overview | null;
@@ -12,7 +12,7 @@ interface AppState {
   profiles: Profile[];
   settings: Settings | null;
   account: AccountStatus | null;
-  appInfo: AppInfo | null;
+  profileStatus: "loading" | "ready" | ErrorInfo;
   preview: boolean;
   refresh: () => Promise<void>;
   refreshProfiles: () => Promise<void>;
@@ -65,10 +65,12 @@ function useMainVisibility() {
 export function AppStateProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<Pick<AppState, "overview" | "overviewError">>({ overview: null, overviewError: null });
   const { overview, overviewError } = status;
-  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profiles, writeProfiles] = useState<Profile[]>([]);
+  const [profileStatus, setProfileStatus] = useState<AppState["profileStatus"]>("loading");
+  const profileRead = useRef(0);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [account, setAccount] = useState<AccountStatus | null>(null);
-  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [account, writeAccount] = useState<AccountStatus | null>(null);
+  const accountRead = useRef(0);
   const visible = useMainVisibility();
   const lastStatus = useRef(status);
   const loaded = useRef(false);
@@ -96,19 +98,36 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, []);
   const refresh = useVisiblePolling(visible, readOverview, 2000, 8000);
 
+  // A slow startup read must not undo a profile save or a newer sign-in.
+  const setProfiles = useCallback((next: Profile[]) => {
+    profileRead.current++;
+    writeProfiles(next);
+    setProfileStatus("ready");
+  }, []);
+
   const refreshProfiles = useCallback(async () => {
+    const id = ++profileRead.current;
+    setProfileStatus("loading");
     try {
-      setProfiles(await api.profiles());
-    } catch {
-      /* surfaced on the Drives page when saving */
+      const next = await api.profiles();
+      if (profileRead.current === id) setProfiles(next);
+    } catch (e) {
+      if (profileRead.current === id) setProfileStatus(errorInfo(e));
     }
+  }, [setProfiles]);
+
+  const setAccount = useCallback((next: AccountStatus) => {
+    accountRead.current++;
+    writeAccount(next);
   }, []);
 
   const refreshAccount = useCallback(async (validate: boolean) => {
+    const id = ++accountRead.current;
     try {
-      setAccount(await api.accountStatus(validate));
+      const next = await api.accountStatus(validate);
+      if (accountRead.current === id) writeAccount(next);
     } catch (e) {
-      setAccount({ state: "unverified", error: errorInfo(e) });
+      if (accountRead.current === id) writeAccount({ state: "unverified", error: errorInfo(e) });
     }
   }, []);
 
@@ -142,11 +161,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       } catch {
         /* defaults stay */
       }
-      try {
-        setAppInfo(await api.appInfo());
-      } catch {
-        /* optional */
-      }
     })();
     void refreshProfiles();
     void refreshAccount(true);
@@ -159,7 +173,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       profiles,
       settings,
       account,
-      appInfo,
+      profileStatus,
       preview: !isTauri,
       refresh,
       refreshProfiles,
@@ -168,7 +182,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       refreshAccount,
       setAccount,
     }),
-    [overview, overviewError, profiles, settings, account, appInfo, refresh, refreshProfiles, updateSettings, refreshAccount],
+    [overview, overviewError, profiles, profileStatus, settings, account, refresh, refreshProfiles, setProfiles, updateSettings, refreshAccount, setAccount],
   );
   const activityHosts = overview?.has_hosts === true ? "available"
     : overviewError || overview?.foreground_unavailable ? "unavailable"

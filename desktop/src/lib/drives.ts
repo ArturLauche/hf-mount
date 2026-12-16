@@ -49,3 +49,10 @@ export function letterTaken(row: DriveRow, rows: DriveRow[], freeLetters: string
 export function newProfileId(): string {
   return `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
+
+/** Pick the default letter: the highest free letter not reserved by a saved drive. */
+export function defaultLetter(free: string[], profiles: Profile[]): string {
+  const reserved = new Set(profiles.map((p) => p.spec.target));
+  const preferred = free.filter((l) => !reserved.has(l));
+  return preferred[preferred.length - 1] ?? free[free.length - 1] ?? "";
+}
