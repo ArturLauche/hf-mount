@@ -31,6 +31,9 @@ const TMP_DIR: &str = ".tmp";
 /// at once doesn't fan out unbounded `download_file` calls. Single-flight
 /// already collapses same-hash opens; this caps cross-hash parallelism.
 const MAX_CONCURRENT_POPULATES: usize = 8;
+/// One active and one queued wave of best-effort whole-file downloads.
+/// A saturated open keeps its normal range reader and can warm on reopen.
+const MAX_BACKGROUND_FILLS: usize = 2 * MAX_CONCURRENT_POPULATES;
 
 struct CacheItem {
     size: u64,
@@ -240,79 +243,65 @@ impl FileCache {
         let _ = fs::remove_file(path);
     }
 
-    /// Populate `hash` by running `fetch(dest)` to download into a tmp file
-    /// inside this cache's `.tmp` directory. On success the tmp file is
-    /// renamed into the canonical location and the entry is published.
-    /// Concurrent populates for the same hash share a single download.
-    /// `expected_size = None` skips the size check (use when the caller
-    /// can't know the final size up front).
-    pub(crate) async fn populate<F, Fut>(
+    /// Claim a fill before spawning. Fire-and-forget opens neither queue
+    /// duplicate waiter tasks nor block a read behind full-file downloads.
+    /// Awaiting callers can still subscribe to the leader's result.
+    pub(crate) fn prepare_populate<F, Fut>(
         self: &Arc<Self>,
         hash: &str,
         expected_size: Option<u64>,
+        wait_for_leader: bool,
         fetch: F,
-    ) -> Result<()>
+    ) -> Option<impl Future<Output = Result<()>> + use<F, Fut>>
     where
         F: FnOnce(PathBuf) -> Fut + Send,
-        Fut: std::future::Future<Output = Result<()>> + Send,
+        Fut: Future<Output = Result<()>> + Send,
     {
-        if hash.is_empty() {
-            return Ok(());
+        if hash.is_empty() || expected_size.is_some_and(|s| !self.fits(s)) {
+            return None;
         }
-        // Files that don't fit in the cache would be downloaded only to be
-        // immediately evicted (taking warm entries down with them), so skip
-        // them entirely. The post-download size check below is the safety net
-        // when `expected_size` was unknown.
-        if expected_size.is_some_and(|s| !self.fits(s)) {
-            return Ok(());
+        let mut inflight = self.inflight.lock().expect("file_cache.inflight poisoned");
+        if self.state.try_read().is_ok_and(|s| s.items.contains_key(hash)) {
+            return None;
         }
-
-        // Fast-path: already cached. Cheap async read lock, no inflight churn.
-        if self.contains(hash).await {
-            return Ok(());
-        }
-
-        let (is_leader, mut rx) = {
-            let mut inflight = self.inflight.lock().expect("file_cache.inflight poisoned");
-            // Re-check under the inflight lock so a concurrent populate that
-            // just finished doesn't get retried. try_read is best-effort: if a
-            // writer is briefly holding `state` we fall through and become a
-            // follower (correct, just slightly wasteful). We intentionally
-            // don't `await` here because that would hold the sync inflight
-            // mutex across a yield point.
-            if self.state.try_read().is_ok_and(|s| s.items.contains_key(hash)) {
-                return Ok(());
+        let claim = if let Some(tx) = inflight.get(hash) {
+            if !wait_for_leader {
+                return None;
             }
-            if let Some(tx) = inflight.get(hash) {
-                (false, tx.subscribe())
-            } else {
-                let (tx, rx) = broadcast::channel::<()>(1);
-                inflight.insert(hash.to_string(), tx);
-                (true, rx)
+            Fill::Follower(self.clone(), hash.to_string(), tx.subscribe())
+        } else {
+            if !wait_for_leader && inflight.len() >= MAX_BACKGROUND_FILLS {
+                return None;
             }
+            let (tx, _) = broadcast::channel(1);
+            inflight.insert(hash.to_string(), tx);
+            // Capture the guard now, so dropping even an unpolled future
+            // releases this hash and wakes its followers.
+            Fill::Leader(InflightGuard {
+                fc: self.clone(),
+                hash: hash.to_string(),
+            })
         };
-
-        if !is_leader {
-            let _ = rx.recv().await;
-            return if self.contains(hash).await {
-                Ok(())
-            } else {
-                Err(Error::Xet(format!("file_cache: populate failed for {hash}")))
-            };
-        }
-
-        // RAII: guarantees inflight cleanup + broadcast even on panic or
-        // future cancellation. Without this, followers would deadlock waiting
-        // on a `Sender` that's still alive in the inflight HashMap.
-        let _guard = InflightGuard {
-            fc: self.clone(),
-            hash: hash.to_string(),
-        };
-        let result = self.populate_inner(hash, expected_size, fetch).await;
-        if let Err(ref e) = result {
-            warn!("file_cache: populate {hash} failed: {e}");
-        }
-        result
+        drop(inflight);
+        Some(async move {
+            match claim {
+                Fill::Follower(cache, hash, mut rx) => {
+                    let _ = rx.recv().await;
+                    if cache.contains(&hash).await {
+                        Ok(())
+                    } else {
+                        Err(Error::Xet(format!("file_cache: populate failed for {hash}")))
+                    }
+                }
+                Fill::Leader(guard) => {
+                    let result = guard.fc.populate_inner(&guard.hash, expected_size, fetch).await;
+                    if let Err(ref e) = result {
+                        warn!("file_cache: populate {} failed: {e}", guard.hash);
+                    }
+                    result
+                }
+            }
+        })
     }
 
     async fn populate_inner<F, Fut>(self: &Arc<Self>, hash: &str, expected_size: Option<u64>, fetch: F) -> Result<()>
@@ -330,6 +319,10 @@ impl FileCache {
             .await
             .map_err(|e| io_err(format!("semaphore closed: {e}")))?;
 
+        // The synchronous admission check may have raced a cache writer.
+        if self.contains(hash).await {
+            return Ok(());
+        }
         let final_path = self.item_path(hash);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent).map_err(|e| io_err(format!("mkdir {parent:?}: {e}")))?;
@@ -398,22 +391,50 @@ impl FileCache {
         if state.total_bytes <= self.capacity {
             return Vec::new();
         }
-        let mut entries: Vec<(&str, u64, u64)> = state
+        let mut excess = state.total_bytes - self.capacity;
+        // A stream of similarly sized shards usually displaces just one.
+        // Skip the auxiliary vector if the oldest item alone is sufficient.
+        if excess <= state.total_bytes / state.items.len().max(1) as u64
+            && let Some((hash, item)) = state
+                .items
+                .iter()
+                .min_by_key(|(_, item)| item.last_access.load(Ordering::Relaxed))
+            && item.size >= excess
+        {
+            let hash = hash.clone();
+            state.total_bytes -= item.size;
+            state.items.remove(&hash);
+            return vec![self.item_path(&hash)];
+        }
+        // Find the shortest LRU prefix covering the excess by bytes, not
+        // by item count. Each partition halves the remaining search. The
+        // original index preserves stable order for tied restart mtimes.
+        let mut entries: Vec<_> = state
             .items
             .iter()
-            .map(|(k, v)| (k.as_str(), v.last_access.load(Ordering::Relaxed), v.size))
+            .enumerate()
+            .map(|(index, (hash, item))| ((item.last_access.load(Ordering::Relaxed), index), hash, item.size))
             .collect();
-        entries.sort_by_key(|(_, t, _)| *t);
-
-        let mut victims = Vec::new();
-        let mut freed = 0u64;
-        for (hash, _, size) in entries {
-            if state.total_bytes - freed <= self.capacity {
-                break;
+        let mut count = 0;
+        let mut rest = entries.as_mut_slice();
+        while !rest.is_empty() {
+            let mid = rest.len() / 2;
+            let (older, pivot, newer) = rest.select_nth_unstable_by_key(mid, |e| e.0);
+            let bytes: u64 = older.iter().map(|e| e.2).sum();
+            if bytes >= excess {
+                rest = older;
+            } else {
+                count += mid + 1;
+                excess = excess.saturating_sub(bytes + pivot.2);
+                if excess == 0 {
+                    break;
+                }
+                rest = newer;
             }
-            victims.push(hash.to_string());
-            freed += size;
         }
+        entries.truncate(count);
+        entries.sort_unstable_by_key(|e| e.0);
+        let victims: Vec<String> = entries.into_iter().map(|(_, hash, _)| hash.clone()).collect();
         let mut to_remove = Vec::with_capacity(victims.len());
         for hash in victims {
             if let Some(item) = state.items.remove(&hash) {
@@ -436,6 +457,11 @@ impl Drop for FileCache {
         // a startup sweep of `<root>/.tmp/*` older than some threshold.
         let _ = fs::remove_dir_all(&self.tmp_dir);
     }
+}
+
+enum Fill {
+    Leader(InflightGuard),
+    Follower(Arc<FileCache>, String, broadcast::Receiver<()>),
 }
 
 /// Drops the leader's inflight entry and notifies followers, regardless of
@@ -461,6 +487,50 @@ impl Drop for InflightGuard {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    impl FileCache {
+        async fn populate<F, Fut>(self: &Arc<Self>, hash: &str, size: Option<u64>, fetch: F) -> Result<()>
+        where
+            F: FnOnce(PathBuf) -> Fut + Send,
+            Fut: Future<Output = Result<()>> + Send,
+        {
+            match self.prepare_populate(hash, size, true, fetch) {
+                Some(fill) => fill.await,
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_fills_are_bounded_and_cancel_safe_before_first_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1024).unwrap();
+        let reserve = |hash: &str, size| {
+            cache.prepare_populate(hash, Some(size), false, |_| async {
+                panic!("a reservation alone should never download")
+            })
+        };
+        assert!(reserve("oversize", 1025).is_none());
+        let mut held: Vec<_> = (0..MAX_BACKGROUND_FILLS)
+            .map(|i| reserve(&format!("aa{i}"), 1).unwrap())
+            .collect();
+        assert!(reserve("aa0", 1).is_none());
+        assert!(reserve("overflow", 1).is_none());
+        let follower = cache
+            .prepare_populate("aa0", Some(1), true, |_| async { Ok(()) })
+            .unwrap();
+        drop(held.swap_remove(0));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), follower)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(reserve("overflow", 1).is_some());
+        assert!(reserve("aa0", 1).is_some());
+        drop(held);
+        assert!(cache.inflight.lock().unwrap().is_empty());
+    }
 
     fn write_file(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
@@ -525,6 +595,43 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Xet(_)));
         assert!(!cache.contains(hash).await);
+    }
+
+    #[test]
+    fn eviction_matches_stable_lru_for_ties_zeroes_and_uneven_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        for capacity in [0, 1, 16, 95, 360, 500, 557, 558, 559, 8192] {
+            let cache = FileCache::new(temp.path(), capacity).unwrap();
+            let items: HashMap<_, _> = (0..121)
+                .map(|i| {
+                    (
+                        format!("{i:04x}"),
+                        CacheItem {
+                            size: if i == 34 { 200 } else { (i * 13) % 7 },
+                            last_access: AtomicU64::new(i % 5),
+                        },
+                    )
+                })
+                .collect();
+            let mut state = State {
+                total_bytes: items.values().map(|e| e.size).sum(),
+                items,
+            };
+            let mut sorted: Vec<_> = state.items.iter().collect();
+            sorted.sort_by_key(|(_, e)| e.last_access.load(Ordering::Relaxed));
+            let mut left = state.total_bytes;
+            let mut expected = Vec::new();
+            for (hash, item) in sorted {
+                if left <= capacity {
+                    break;
+                }
+                left -= item.size;
+                expected.push(cache.item_path(hash));
+            }
+            assert_eq!(cache.evict_locked(&mut state), expected);
+            assert_eq!(state.total_bytes, left);
+            assert_eq!(state.items.len() + expected.len(), 121);
+        }
     }
 
     #[tokio::test]

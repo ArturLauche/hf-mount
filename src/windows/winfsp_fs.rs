@@ -211,9 +211,9 @@ impl Adapter {
         if names::windows_name_problem(name).is_some() {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
-        let found = if names::is_shell_probe_name(name) {
-            // Answer File Explorer's per-folder probes from the listing only.
-            self.lookup_listed(parent, |n| n == name)?
+        let shell_probe = names::is_shell_probe_name(name);
+        let found = if shell_probe {
+            None
         } else {
             match self.rt.block_on(self.vfs.lookup(parent, name)) {
                 Ok(attr) => Some((attr, name.to_string())),
@@ -223,7 +223,18 @@ impl Adapter {
         };
         let found = match found {
             Some(hit) => Some(hit),
-            None if self.case_fallback => self.lookup_case_insensitive(parent, name)?,
+            None if shell_probe || self.case_fallback => self
+                .rt
+                .block_on(crate::winfs::dirlist::listed_child(
+                    &self.vfs,
+                    parent,
+                    name,
+                    shell_probe,
+                    self.case_fallback,
+                ))
+                .map_err(errno)?
+                .map(|(ino, actual)| self.attr(ino).map(|attr| (attr, actual)))
+                .transpose()?,
             None => None,
         };
         match found {
@@ -233,33 +244,6 @@ impl Adapter {
             Some(hit) => Ok(hit),
             None => Err(STATUS_OBJECT_NAME_NOT_FOUND),
         }
-    }
-
-    fn lookup_listed(&self, parent: u64, matches: impl Fn(&str) -> bool) -> NtResult<Option<(VirtualFsAttr, String)>> {
-        let entries = self.rt.block_on(self.vfs.readdir(parent)).map_err(errno)?;
-        for entry in entries {
-            if entry.name == "." || entry.name == ".." || !matches(&entry.name) {
-                continue;
-            }
-            return Ok(Some((self.attr(entry.ino)?, entry.name)));
-        }
-        Ok(None)
-    }
-
-    fn lookup_case_insensitive(&self, parent: u64, name: &str) -> NtResult<Option<(VirtualFsAttr, String)>> {
-        let entries = self.rt.block_on(self.vfs.readdir(parent)).map_err(errno)?;
-        let candidates = entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .filter(|n| *n != "." && *n != ".." && names::is_representable(n));
-        let Some(actual) = names::unique_case_insensitive_match(name, candidates).map(str::to_string) else {
-            return Ok(None);
-        };
-        let entry = entries
-            .iter()
-            .find(|e| e.name == actual)
-            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-        Ok(Some((self.attr(entry.ino)?, actual)))
     }
 
     /// Resolve path components to (attributes, parent inode).
@@ -680,14 +664,12 @@ unsafe extern "system" fn read(
         let mut done = 0usize;
         // Windows (like FUSE) must not see a short read before EOF.
         while done < want {
-            let (data, eof) =
-                a.rt.block_on(a.vfs.read(fh, offset + done as u64, (want - done) as u32))
+            let (n, eof) =
+                a.rt.block_on(a.vfs.read_into(fh, offset + done as u64, &mut out[done..]))
                     .map_err(errno)?;
-            let n = data.len().min(want - done);
             if n == 0 {
                 break;
             }
-            out[done..done + n].copy_from_slice(&data[..n]);
             done += n;
             if eof {
                 break;
@@ -871,8 +853,14 @@ unsafe extern "system" fn can_delete(fs: *mut FspFileSystem, ctx: *mut c_void, _
             return Err(STATUS_CANNOT_DELETE);
         }
         if h.is_dir {
-            let entries = a.rt.block_on(a.vfs.readdir(h.ino)).map_err(errno)?;
-            if entries.iter().any(|e| e.name != "." && e.name != "..") {
+            let nonempty =
+                a.rt.block_on(a.vfs.inspect_directory(h.ino, |table, dir| {
+                    dir.children.iter().any(|child| {
+                        child.name.as_ref() != "." && child.name.as_ref() != ".." && table.get(child.ino).is_some()
+                    })
+                }))
+                .map_err(errno)?;
+            if nonempty {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY);
             }
         }

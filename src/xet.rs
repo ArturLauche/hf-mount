@@ -208,6 +208,9 @@ pub struct StagingDir {
 struct StagingRoot {
     dir: PathBuf,
     keep: AtomicBool,
+    /// Only a plan-selection hint. Accounting drift must never decide
+    /// whether a particular file can be removed.
+    nonempty_files: AtomicU64,
 }
 
 impl Drop for StagingRoot {
@@ -233,6 +236,7 @@ impl StagingDir {
             root: Arc::new(StagingRoot {
                 dir,
                 keep: AtomicBool::new(false),
+                nonempty_files: AtomicU64::new(0),
             }),
             bytes_used: Arc::new(AtomicU64::new(0)),
             max_bytes,
@@ -253,6 +257,29 @@ impl StagingDir {
     /// Get the staging path for a given inode.
     pub fn path(&self, inode: u64) -> PathBuf {
         self.root.dir.join(format!("ino_{:x}", inode))
+    }
+
+    /// Avoid the blocking task and directory walk for small or dense
+    /// mounts: a few probes in LRU order are cheaper there.
+    pub(crate) fn sparse_staging(&self, inode_count: usize) -> bool {
+        inode_count >= 256 && self.root.nonempty_files.load(Ordering::Relaxed) < inode_count as u64 / 2
+    }
+
+    /// Enumerate inode-keyed staging, not HTTP downloads or temporary files.
+    /// The caller still opens only paths reconstructed by Self::path.
+    pub(crate) fn staged_inodes(&self) -> std::io::Result<Vec<u64>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(self.root())? {
+            let name = entry?.file_name();
+            if let Some(hex) = name.to_str().and_then(|name| name.strip_prefix("ino_"))
+                && (hex.len() == 1 || !hex.starts_with('0'))
+                && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && let Ok(ino) = u64::from_str_radix(hex, 16)
+            {
+                files.push(ino);
+            }
+        }
+        Ok(files)
     }
 
     /// Size of the on-disk staging file for `inode`, or 0 if it doesn't exist.
@@ -297,6 +324,18 @@ impl StagingDir {
     /// Saturates at zero on shrink to tolerate accounting drift. Covers
     /// plain add (old=0), plain remove (new=0), and in-place resize.
     pub fn resize_bytes(&self, old: u64, new: u64) {
+        if self.has_budget() && (old == 0) != (new == 0) {
+            let _ = self
+                .root
+                .nonempty_files
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(if old == 0 {
+                        n.saturating_add(1)
+                    } else {
+                        n.saturating_sub(1)
+                    })
+                });
+        }
         self.bytes_used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(old).saturating_add(new))

@@ -309,7 +309,7 @@ impl InodeEntry {
 }
 
 pub struct InodeTable {
-    /// Status only. Mutable entry access, unlink, and subtree removal
+    /// Mutable entry access, unlink, and subtree removal
     /// invalidate this count under the table's existing write lock. New
     /// entries are clean; eviction removes only clean files or orphans.
     dirty_count: OnceLock<usize>,
@@ -512,9 +512,9 @@ impl InodeTable {
             return Vec::new();
         }
         // BinaryHeap is a max-heap on the first tuple element (timestamp).
-        // Keep size ≤ max by popping the newest when we overflow, so what
-        // remains is the `max` oldest.
-        let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(max + 1);
+        // Once full, only candidates older than the newest pick can
+        // change the heap.
+        let mut heap: BinaryHeap<(u64, u64)> = BinaryHeap::with_capacity(max.min(self.inodes.len()));
         for e in self.inodes.values() {
             if e.kind != InodeKind::File
                 || e.nlink == 0
@@ -524,9 +524,13 @@ impl InodeTable {
             {
                 continue;
             }
-            heap.push((e.eviction.last_touched.load(Ordering::Relaxed), e.inode));
-            if heap.len() > max {
-                heap.pop();
+            let candidate = (e.eviction.last_touched.load(Ordering::Relaxed), e.inode);
+            if heap.len() < max {
+                heap.push(candidate);
+            } else if let Some(mut newest) = heap.peek_mut()
+                && candidate < *newest
+            {
+                *newest = candidate;
             }
         }
         // Resolve names in a second pass (oldest-first). One allocation
@@ -539,23 +543,32 @@ impl InodeTable {
             .collect()
     }
 
-    /// Return file inodes that are clean, have no open handles, and no
-    /// pending renames, sorted by `last_touched` ascending. Used by the
-    /// staging GC to reclaim the oldest-accessed staging files first.
-    pub(crate) fn staging_gc_candidates(&self) -> Vec<u64> {
-        let mut picks: Vec<(u64, u64)> = self
-            .inodes
-            .values()
-            .filter(|e| {
-                e.kind == InodeKind::File
-                    && e.nlink > 0
-                    && !e.is_dirty()
-                    && e.pending_deletes.is_empty()
-                    && e.eviction.open_handles.load(Ordering::Relaxed) == 0
-            })
-            .map(|e| (e.eviction.last_touched.load(Ordering::Relaxed), e.inode))
-            .collect();
-        picks.sort_by_key(|&(ts, _)| ts);
+    /// Rechecked after taking the staging lock: a file may have been
+    /// reopened or dirtied while GC was waiting.
+    pub(super) fn staging_gc_eligible(&self, e: &InodeEntry) -> bool {
+        e.kind == InodeKind::File
+            && e.nlink > 0
+            && !self.is_held_locally(e)
+            && e.pending_deletes.is_empty()
+            && e.eviction.open_handles.load(Ordering::Relaxed) == 0
+    }
+
+    /// Rank just the staged files, falling back to the full inode table if
+    /// the staging directory could not be enumerated.
+    pub(super) fn staging_gc_candidates(&self, staged: Option<Vec<u64>>) -> Vec<u64> {
+        let rank = |e: &InodeEntry| {
+            self.staging_gc_eligible(e)
+                .then(|| (e.eviction.last_touched.load(Ordering::Relaxed), e.inode))
+        };
+        let mut picks: Vec<_> = match staged {
+            Some(files) => files
+                .into_iter()
+                .filter_map(|ino| self.get(ino))
+                .filter_map(rank)
+                .collect(),
+            None => self.inodes.values().filter_map(rank).collect(),
+        };
+        picks.sort_unstable();
         picks.into_iter().map(|(_, ino)| ino).collect()
     }
 
@@ -704,7 +717,11 @@ impl InodeTable {
         // One Arc allocation per name, shared by InodeEntry.name and the
         // parent's DirChild.name — clones below are refcount bumps.
         let name_arc: Arc<str> = Arc::from(name);
-        let full_path_arc: Arc<str> = Arc::from(full_path);
+        let full_path_arc = if parent == ROOT_INODE && name_arc.as_ref() == full_path {
+            name_arc.clone()
+        } else {
+            Arc::from(full_path)
+        };
         let entry = InodeEntry {
             inode,
             parent,
@@ -781,6 +798,18 @@ impl InodeTable {
     /// Return inodes of all dirty files (excludes symlinks — they have no content to flush).
     pub fn dirty_inos(&self) -> Vec<u64> {
         self.dirty_files().map(|e| e.inode).collect()
+    }
+
+    /// Do not rescan a clean mount on each optional flush tick. A mutable
+    /// inode borrow invalidates the count. Explicit retries and shutdown
+    /// still use the full dirty_inos scan, independent of this hint.
+    pub(super) fn periodic_dirty_inos(&self) -> Vec<u64> {
+        if self.dirty_count.get() == Some(&0) {
+            return Vec::new();
+        }
+        let dirty = self.dirty_inos();
+        let _ = self.dirty_count.set(dirty.len());
+        dirty
     }
 
     /// Snapshot of files still linked into the tree. An open, unlinked inode

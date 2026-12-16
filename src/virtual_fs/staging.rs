@@ -72,8 +72,8 @@ impl StagingCoordinator {
 
     /// Reclaim a single clean inode's staging file when usage exceeds the
     /// disk budget. Takes the per-inode lock so in-flight opens can't race
-    /// the unlink, then re-checks `is_dirty` under the inode read lock to
-    /// catch a concurrent writer that set dirty while we waited. Returns
+    /// the unlink, then re-checks eligibility under the inode read lock
+    /// to catch a writer or a new handle while we waited. Returns
     /// true when the file was actually removed.
     pub(crate) async fn gc_one(&self, ino: u64, inodes: &RwLock<InodeTable>) -> bool {
         let Some(dir) = self.dir() else { return false };
@@ -82,12 +82,11 @@ impl StagingCoordinator {
         }
         let lock = self.lock(ino);
         let _guard = lock.lock().await;
-        let still_clean = inodes
-            .read()
-            .expect("inodes poisoned")
-            .get(ino)
-            .is_some_and(|entry| !entry.is_dirty());
-        still_clean && dir.try_remove(ino)
+        let eligible = {
+            let table = inodes.read().expect("inodes poisoned");
+            table.get(ino).is_some_and(|entry| table.staging_gc_eligible(entry))
+        };
+        eligible && dir.is_over_limit() && dir.try_remove(ino)
     }
 
     /// Reclaim staging files by least-recently-touched order until the disk
@@ -99,7 +98,20 @@ impl StagingCoordinator {
         if !dir.is_over_limit() {
             return 0;
         }
-        let candidates = inodes.read().expect("inodes poisoned").staging_gc_candidates();
+        // Most files on a large mount have never had local staging.
+        // Discover the few that do without probing every remote inode or
+        // holding the table lock across filesystem I/O.
+        let inode_count = inodes.read().expect("inodes poisoned").len();
+        let staged = if dir.sparse_staging(inode_count) {
+            let scan = dir.clone();
+            tokio::task::spawn_blocking(move || scan.staged_inodes())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let candidates = inodes.read().expect("inodes poisoned").staging_gc_candidates(staged);
         let mut count = 0;
         for ino in candidates {
             if !dir.is_over_limit() {

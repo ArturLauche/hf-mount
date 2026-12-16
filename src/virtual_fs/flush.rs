@@ -96,26 +96,6 @@ impl FlushManager {
         let pending_deletes = Arc::new(Mutex::new(DeleteQueue::default()));
 
         let (tx, rx) = mpsc::unbounded_channel::<FlushSignal>();
-        if !interval.is_zero() {
-            // Periodic flush of open dirty files (long-lived writers never
-            // release()). A weak sender so this task cannot keep the channel
-            // open past shutdown; it exits once the flush loop is gone.
-            let weak_tx = tx.downgrade();
-            let inodes = inodes.clone();
-            runtime.spawn(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    let Some(tx) = weak_tx.upgrade() else { return };
-                    let dirty = inodes.read().expect("inodes poisoned").dirty_inos();
-                    let signals = dirty.into_iter().map(FlushSignal::Dirty).chain([FlushSignal::Tick]);
-                    for signal in signals {
-                        if tx.send(signal).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
         let bg_errors = errors.clone();
         let bg_deletes = pending_deletes.clone();
         let bg_hub = hub_client.clone();
@@ -128,6 +108,7 @@ impl FlushManager {
             bg_errors,
             debounce,
             max_batch_window,
+            interval,
             bg_deletes,
         ));
 
@@ -299,6 +280,20 @@ pub(super) fn run_blocking<F: FnOnce()>(f: F) {
 
 // ── Background tasks ──────────────────────────────────────────────────
 
+async fn next_signal(
+    rx: &mut mpsc::UnboundedReceiver<FlushSignal>,
+    ticker: &mut Option<tokio::time::Interval>,
+) -> Option<FlushSignal> {
+    let Some(ticker) = ticker else { return rx.recv().await };
+    if rx.is_closed() {
+        return rx.recv().await;
+    }
+    tokio::select! {
+        signal = rx.recv() => signal,
+        _ = ticker.tick() => Some(FlushSignal::Tick),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_loop(
     mut rx: mpsc::UnboundedReceiver<FlushSignal>,
@@ -309,45 +304,44 @@ async fn flush_loop(
     flush_errors: Arc<Mutex<HashMap<u64, String>>>,
     debounce: Duration,
     max_batch_window: Duration,
+    interval: Duration,
     pending_deletes: Arc<Mutex<DeleteQueue>>,
 ) {
-    loop {
-        // Wait for the first signal
-        let first = match rx.recv().await {
-            Some(FlushSignal::Tick) => continue, // nothing was dirty
-            Some(sig) => sig,
-            None => return, // channel closed, exit
-        };
-
-        let mut signals = vec![first];
-
-        // Debounce: keep collecting for debounce duration after each new item,
-        // but cap total wait at max_batch_window to avoid unbounded delay.
+    // The consumer owns the timer. A stalled upload cannot queue a copy
+    // of every dirty inode per tick, or replay a burst when it resumes.
+    let mut ticker = (!interval.is_zero()).then(|| {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks
+    });
+    while let Some(mut signal) = next_signal(&mut rx, &mut ticker).await {
+        let mut dirty_inos = Vec::new();
+        let mut wake_deletes = false;
         let window_deadline = tokio::time::Instant::now() + max_batch_window;
         loop {
+            match signal {
+                FlushSignal::Dirty(ino) => dirty_inos.push(ino),
+                FlushSignal::WakeDeletes => wake_deletes = true,
+                FlushSignal::Tick => {
+                    let dirty = inodes.read().expect("inodes poisoned").periodic_dirty_inos();
+                    dirty_inos.extend(dirty);
+                    break;
+                }
+            }
             let remaining = window_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let timeout = debounce.min(remaining);
-            match tokio::time::timeout(timeout, rx.recv()).await {
-                Ok(Some(FlushSignal::Tick)) => break, // periodic flush: batch closes now
-                Ok(Some(sig)) => signals.push(sig),
-                _ => break, // timeout (debounce expired) or channel closed
+            match tokio::time::timeout(timeout, next_signal(&mut rx, &mut ticker)).await {
+                Ok(Some(next)) => signal = next,
+                _ => break, // debounce expired or sender gone
             }
         }
-
-        // Flush queued remote deletes alongside dirty writes.
+        if dirty_inos.is_empty() && !wake_deletes {
+            continue;
+        }
         flush_pending_deletes(&pending_deletes, &*hub_client).await;
-
-        // Extract dirty inode IDs (WakeDeletes signals carry no inode).
-        let dirty_inos: Vec<u64> = signals
-            .into_iter()
-            .filter_map(|sig| match sig {
-                FlushSignal::Dirty(ino) => Some(ino),
-                FlushSignal::WakeDeletes | FlushSignal::Tick => None,
-            })
-            .collect();
 
         if !dirty_inos.is_empty() {
             info!("Flushing batch of {} dirty file(s)", dirty_inos.len());
@@ -727,4 +721,64 @@ async fn upload_chunks_preserves_order_and_limits_parallel_bytes() {
         assert_eq!(files[two_start].hash(), format!("mock_hash_{two_first}"));
         assert_eq!(files[two_end].hash(), format!("mock_hash_{two_last}"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_flush_after_idle_and_stall_preserves_new_generations() {
+    use crate::test_mocks::{MockHub, MockXet};
+    use crate::virtual_fs::inode::{InodeKind, ROOT_INODE};
+    use crate::xet::StagingDir;
+
+    let hub = MockHub::new();
+    let xet = MockXet::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = StagingDir::new(temp.path(), 0);
+    let mut table = InodeTable::default();
+    let ino = table.insert(
+        ROOT_INODE,
+        "log".into(),
+        "log".into(),
+        InodeKind::File,
+        2,
+        UNIX_EPOCH,
+        None,
+        0o644,
+        0,
+        0,
+    );
+    std::fs::write(dir.path(ino), b"ok").unwrap();
+    let table = Arc::new(RwLock::new(table));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(flush_loop(
+        rx,
+        xet.clone(),
+        Arc::new(StagingCoordinator::new(Some(dir))),
+        hub.clone(),
+        table.clone(),
+        Default::default(),
+        Duration::from_secs(5),
+        Duration::from_secs(20),
+        Duration::from_millis(10),
+        Default::default(),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
+    assert!(table.read().unwrap().periodic_dirty_inos().is_empty());
+    let first = xet.install_upload_gate();
+    table.write().unwrap().get_mut(ino).unwrap().set_dirty();
+    first.entered.notified().await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(hub.take_batch_log().is_empty());
+    table.write().unwrap().get_mut(ino).unwrap().set_dirty();
+    let second = xet.install_upload_gate();
+    first.release.notify_one();
+    second.entered.notified().await;
+    assert_eq!(hub.take_batch_log().len(), 1);
+    assert_eq!(table.read().unwrap().periodic_dirty_inos(), [ino]);
+    second.release.notify_one();
+    drop(tx);
+    task.await.unwrap();
+    assert_eq!(hub.take_batch_log().len(), 1);
+    assert!(table.read().unwrap().dirty_inos().is_empty());
 }

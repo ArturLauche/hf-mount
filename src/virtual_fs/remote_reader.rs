@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::stream::{FuturesUnordered, TryStreamExt};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -462,18 +462,33 @@ impl RemoteReader {
         let last = (end - 1) / BLOCK_SIZE;
 
         let skip = offset - first * BLOCK_SIZE;
-        let parts = match self.collect(first, last, skip).await {
-            Ok(parts) => parts,
+        // The common mmap / small-read path only needs one slot. Allocate
+        // larger requests before taking the reader lock.
+        let mut one = [None];
+        let mut many;
+        let parts: &mut [Option<Bytes>] = if first == last {
+            &mut one
+        } else {
+            many = vec![None; (last - first + 1) as usize];
+            &mut many
+        };
+        match self.collect(first, last, skip, parts).await {
+            Ok(()) => {}
             // A fetch this read only joined gave up, maybe before the network
             // came back: try once more, with fetches of its own.
-            Err((_, true)) => self.collect(first, last, skip).await.map_err(|(errno, _)| errno)?,
+            Err((_, true)) => {
+                parts.fill(None);
+                self.collect(first, last, skip, parts)
+                    .await
+                    .map_err(|(errno, _)| errno)?;
+            }
             Err((errno, false)) => return Err(errno),
-        };
+        }
         if self.forward_only {
             self.drop_read(first, last, end);
         }
 
-        let data = assemble(&parts, skip, (end - offset) as usize);
+        let data = assemble(parts, skip, (end - offset) as usize);
         Ok((data, end == self.file_size))
     }
 
@@ -481,30 +496,25 @@ impl RemoteReader {
     /// block `first`, once all of them arrived. On failure, the errno, and
     /// whether the fetch that failed was one the read joined rather than
     /// started.
-    async fn collect(self: &Arc<Self>, first: u64, last: u64, skip: u64) -> Result<Vec<Option<Bytes>>, (i32, bool)> {
-        let (mut parts, waiting) = self.plan(first, last, skip);
-        if let Some(mut waiting) = waiting {
+    async fn collect(
+        self: &Arc<Self>,
+        first: u64,
+        last: u64,
+        skip: u64,
+        parts: &mut [Option<Bytes>],
+    ) -> Result<(), (i32, bool)> {
+        if let Some(mut waiting) = self.plan(first, last, skip, parts) {
             let started = std::time::Instant::now();
-            // All at once, in the order they arrive: a block whose fetch gave
-            // up ends the read without waiting for the slower ones.
-            let mut fills: FuturesUnordered<_> = waiting
-                .waits
-                .iter_mut()
-                .map(|wait| async move {
-                    let joined = wait.joined;
-                    match wait.fill.wait_for(Option::is_some).await {
-                        Ok(fill) => fill
-                            .clone()
-                            .expect("wait_for returns a filled value")
-                            .map(|data| (wait.index, data))
-                            .map_err(|errno| (errno, joined)),
-                        // The fetch task ended without an outcome (runtime shutdown).
-                        Err(_) => Err((libc::EIO, joined)),
-                    }
-                })
-                .collect();
-            while let Some((index, data)) = fills.try_next().await? {
+            if let [wait] = waiting.waits.as_mut_slice() {
+                let (index, data) = wait.receive().await?;
                 parts[index] = Some(data);
+            } else {
+                // In arrival order: a block whose fetch gave up ends the
+                // read without waiting for the slower ones.
+                let mut fills: FuturesUnordered<_> = waiting.waits.iter_mut().map(Wait::receive).collect();
+                while let Some((index, data)) = fills.try_next().await? {
+                    parts[index] = Some(data);
+                }
             }
             debug!(
                 "reader: read at {} of {} waited {:?}",
@@ -513,7 +523,7 @@ impl RemoteReader {
                 started.elapsed()
             );
         }
-        Ok(parts)
+        Ok(())
     }
 
     fn block_count(&self) -> u64 {
@@ -526,8 +536,8 @@ impl RemoteReader {
 
     /// Collect the blocks of a read, which starts `skip` bytes into block
     /// `first`, start fetches for missing blocks and for read-ahead, and
-    /// return the data at hand plus the wait for the rest.
-    fn plan(self: &Arc<Self>, first: u64, last: u64, skip: u64) -> (Vec<Option<Bytes>>, Option<Waiting<'_>>) {
+    /// fill the ready slots of the empty output and return the wait for the rest.
+    fn plan(self: &Arc<Self>, first: u64, last: u64, skip: u64, parts: &mut [Option<Bytes>]) -> Option<Waiting<'_>> {
         // Declared before the lock, so that a panic releases the lock before
         // the fetches drop: dropping one locks the state to fail its blocks.
         let fetches;
@@ -551,7 +561,6 @@ impl RemoteReader {
             state.starved = false;
         }
 
-        let mut parts = Vec::with_capacity((last - first + 1) as usize);
         let mut waits = Vec::new();
         let mut runs: Vec<(u64, u64, bool)> = Vec::new();
         let mut progress = false;
@@ -574,7 +583,7 @@ impl RemoteReader {
                         state.mark_read(block, data.len() as u64);
                         progress = true;
                     }
-                    parts.push(Some(data));
+                    parts[index] = Some(data);
                 }
                 Some(Block::Pending { fill, waiters, fetch }) => {
                     let first_waiter = *waiters == 0;
@@ -588,12 +597,10 @@ impl RemoteReader {
                     if first_waiter {
                         state.pending_read_bytes += self.block_len(block);
                     }
-                    parts.push(None);
                     progress = true;
                 }
                 None => {
                     push_block(&mut runs, block, false, first);
-                    parts.push(None);
                     progress = true;
                 }
             }
@@ -643,7 +650,7 @@ impl RemoteReader {
         };
         drop(guard);
         self.spawn_fetches(fetches);
-        (parts, waiting)
+        waiting
     }
 
     /// Add the read-ahead range `[start, end)` of stream `index` to `runs`,
@@ -1092,6 +1099,20 @@ struct Wait {
     fill: watch::Receiver<Fill>,
 }
 
+impl Wait {
+    async fn receive(&mut self) -> Result<(usize, Bytes), (i32, bool)> {
+        match self.fill.wait_for(Option::is_some).await {
+            Ok(fill) => fill
+                .clone()
+                .expect("wait_for returns a filled value")
+                .map(|data| (self.index, data))
+                .map_err(|errno| (errno, self.joined)),
+            // The fetch task ended without an outcome (runtime shutdown).
+            Err(_) => Err((libc::EIO, self.joined)),
+        }
+    }
+}
+
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut guard = self.reader.lock();
@@ -1362,10 +1383,13 @@ fn push_block(runs: &mut Vec<(u64, u64, bool)>, block: u64, read_ahead: bool, ne
 
 /// Concatenate block data and cut `[skip, skip + len)` out of it. A read
 /// inside one block is a zero-copy slice.
-fn assemble(parts: &[Option<Bytes>], skip: u64, len: usize) -> Bytes {
+fn assemble(parts: &mut [Option<Bytes>], skip: u64, len: usize) -> Bytes {
     let skip = skip as usize;
-    if let [Some(block)] = parts {
-        return block.slice(skip..skip + len);
+    if let [part] = parts {
+        let mut block = part.take().expect("all blocks collected");
+        block.advance(skip);
+        block.truncate(len);
+        return block;
     }
     let mut out = BytesMut::with_capacity(len);
     let mut skip = skip;
