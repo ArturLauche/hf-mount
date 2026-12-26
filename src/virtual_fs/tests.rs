@@ -1082,6 +1082,147 @@ fn lookup_missing_under_unloaded_parent_populates_negative_cache() {
     });
 }
 
+// ── Request coalescing (single-flight Hub requests) ──────────────────
+//
+// These fire N=8 concurrent lookups through `join_all` while the mock's
+// pause barriers hold the leader's response open, so every follower piles
+// onto the same in-flight request. The call counters prove the coalescing:
+// without it each lookup issues its own HEAD/list (8, or 2N for the miss
+// path); with it the whole burst costs 1 (or 2).
+
+/// Stale known file, 8 concurrent lookups: all re-validate through one
+/// coalesced HEAD instead of 8 independent ones.
+#[test]
+fn concurrent_lookups_of_stale_file_coalesce_into_one_head() {
+    let hub = MockHub::new();
+    hub.add_file("file.txt", 100, Some("hash1"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let ino = vfs.lookup(ROOT_INODE, "file.txt").await.unwrap().ino;
+        // Expire the revalidation stamp so every lookup re-validates via HEAD.
+        vfs.inode_table.write().unwrap().get_mut(ino).unwrap().last_revalidated = None;
+
+        let pre_head = hub.head_file_call_count();
+        let resume = hub.head_pause.arm();
+        let lookups: Vec<_> = (0..8).map(|_| vfs.lookup(ROOT_INODE, "file.txt")).collect();
+        let mut all = Box::pin(futures::future::join_all(lookups));
+        // One poll parks the leader in the paused HEAD and every follower on
+        // the coalesced wait.
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        for result in all.await {
+            assert_eq!(result.unwrap().size, 100);
+        }
+        let heads = hub.head_file_call_count();
+        println!("stale-file burst: head_file calls {pre_head} -> {heads} (8 concurrent lookups)");
+        assert_eq!(heads, pre_head + 1, "8 concurrent lookups must coalesce into 1 HEAD");
+    });
+}
+
+/// Fresh-listed miss path, 8 concurrent lookups of one absent path: the
+/// HEAD probe and the has_children list probe each coalesce, so the burst
+/// costs 2 Hub requests instead of 2N. The VFS negative cache is disabled
+/// (negative_ttl=0) so it cannot absorb late lookups and mask the Hub
+/// request count being measured.
+#[test]
+fn concurrent_lookups_of_absent_path_coalesce_head_and_list() {
+    let hub = MockHub::new();
+    hub.add_file("subdir/known.txt", 1, Some("h"), None);
+    let xet = MockXet::new();
+    let rt = new_runtime();
+    let vfs = make_test_vfs(
+        hub.clone(),
+        xet.clone(),
+        TestOpts {
+            negative_ttl: Duration::ZERO,
+            ..Default::default()
+        },
+        &rt,
+    );
+
+    rt.block_on(async {
+        let subdir = vfs.lookup(ROOT_INODE, "subdir").await.unwrap();
+        // Load the parent listing so the miss takes the fresh-listed path
+        // (HEAD probe + has_children) instead of a full re-listing.
+        let _ = vfs.readdir(subdir.ino).await.unwrap();
+
+        let pre_head = hub.head_file_call_count();
+        let pre_list = hub.list_tree_call_count();
+        let resume_head = hub.head_pause.arm();
+        let resume_tree = hub.tree_pause.arm();
+        let lookups: Vec<_> = (0..8).map(|_| vfs.lookup(subdir.ino, "ghost.txt")).collect();
+        let mut all = Box::pin(futures::future::join_all(lookups));
+        // Round 1: the leader parks in the paused HEAD, followers on the wait.
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        resume_head.send(()).unwrap();
+        // Round 2: the HEAD resolves for everyone; the tree leader parks in
+        // the paused list, the rest on the coalesced wait.
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        resume_tree.send(()).unwrap();
+        for result in all.await {
+            assert_eq!(result.unwrap_err(), libc::ENOENT);
+        }
+        let heads = hub.head_file_call_count();
+        let lists = hub.list_tree_call_count();
+        println!(
+            "absent-path burst: head_file {pre_head} -> {heads}, list_tree {pre_list} -> {lists} (8 concurrent lookups)"
+        );
+        assert_eq!(heads, pre_head + 1, "8 concurrent HEAD probes must coalesce into 1");
+        assert_eq!(
+            lists,
+            pre_list + 1,
+            "8 concurrent has_children probes must coalesce into 1"
+        );
+    });
+}
+
+/// Leader failure: one coalesced transient HEAD failure fails the whole
+/// burst with EAGAIN (no false negative-cache insert), and a retry succeeds.
+#[test]
+fn coalesced_head_failure_fails_the_burst_without_false_negative() {
+    let hub = MockHub::new();
+    hub.add_file("subdir/known.txt", 1, Some("h"), None);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        let subdir = vfs.lookup(ROOT_INODE, "subdir").await.unwrap();
+        let _ = vfs.readdir(subdir.ino).await.unwrap();
+        // The file appears remotely after the parent's listing was cached.
+        hub.add_file("subdir/fresh.txt", 9, Some("h_fresh"), None);
+
+        let pre_head = hub.head_file_call_count();
+        hub.fail_next_head_with_status(429);
+        let resume = hub.head_pause.arm();
+        let lookups: Vec<_> = (0..8).map(|_| vfs.lookup(subdir.ino, "fresh.txt")).collect();
+        let mut all = Box::pin(futures::future::join_all(lookups));
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        for result in all.await {
+            assert_eq!(
+                result.unwrap_err(),
+                libc::EAGAIN,
+                "every follower must get the leader's transient failure"
+            );
+        }
+        assert_eq!(
+            hub.head_file_call_count(),
+            pre_head + 1,
+            "the burst shares one failed HEAD"
+        );
+        assert!(
+            !vfs.negative_cache_check("subdir/fresh.txt"),
+            "a transient failure must not negative-cache the path"
+        );
+
+        // The failure was one-shot: a retry resolves the file.
+        let attr = vfs.lookup(subdir.ino, "fresh.txt").await.unwrap();
+        assert_eq!(attr.size, 9);
+    });
+}
+
 /// A file appears remotely after the parent's listing was cached. A lookup
 /// hitting `FastResult::Miss` must re-validate via HEAD and surface the new
 /// entry instead of trusting the stale cache.

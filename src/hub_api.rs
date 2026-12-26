@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,6 +7,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use xet_client::cas_client::auth::{AuthError, TokenInfo, TokenRefresher};
 
@@ -239,7 +241,7 @@ pub enum BatchOp {
 }
 
 /// Metadata returned by HEAD on the resolve endpoint
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HeadFileInfo {
     pub xet_hash: Option<String>,
     pub etag: Option<String>,
@@ -289,6 +291,174 @@ impl CommitHistory {
     }
 }
 
+// ── Request coalescing ───────────────────────────────────────────────
+
+/// Rebuild an equivalent error for coalesced followers: `Error` is not
+/// `Clone` (the io/json/http variants wrap non-Clone inner types), so the
+/// copy preserves what callers observe — `status()`, `is_transient()`,
+/// `to_errno()`, `retry_after()` and the message. Hub status errors (the
+/// common failure: 429/5xx/404/403) clone exactly. A transient transport
+/// failure maps to a synthetic 503: no existing variant expresses
+/// "transient without a status", and 503 keeps `is_transient()` and the
+/// EAGAIN errno mapping identical; the only status check on the coalesced
+/// paths is `== Some(404)`, which is unaffected.
+fn duplicate_error(err: &Error) -> Error {
+    match err {
+        Error::Hub {
+            message,
+            status,
+            retry_after,
+        } => Error::Hub {
+            message: message.clone(),
+            status: *status,
+            retry_after: *retry_after,
+        },
+        Error::Xet(msg) => Error::Xet(msg.clone()),
+        Error::Io(err) => Error::Io(match err.raw_os_error() {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::new(err.kind(), err.to_string()),
+        }),
+        Error::Json(err) => Error::Hub {
+            message: format!("JSON error: {err}"),
+            status: None,
+            retry_after: None,
+        },
+        Error::Http(err) => Error::Hub {
+            message: format!("HTTP error: {err}"),
+            // Preserve transience: connect/timeout failures stay retryable.
+            status: is_transient_http(err).then_some(503),
+            retry_after: None,
+        },
+    }
+}
+
+/// One coalesced in-flight request: the leader's result slot plus the wake
+/// channel followers sleep on.
+struct InflightEntry<T> {
+    wake: broadcast::Sender<()>,
+    /// Published by the leader before the drop-wake, so every follower that
+    /// wakes finds it. `None` while the leader runs, or when it was
+    /// cancelled before publishing.
+    result: Mutex<Option<Arc<Result<T>>>>,
+}
+
+/// The outcome of claiming a coalesced request slot.
+enum Claim<T> {
+    /// This caller leads the request and shares the result.
+    Leader(InflightGuard<T>),
+    /// Another caller leads; wait for its result.
+    Follower(Arc<InflightEntry<T>>, broadcast::Receiver<()>),
+}
+
+/// Per-key single-flight coalescing for identical in-flight Hub requests,
+/// mirroring `cached_xet_client.rs` (checking the map and claiming a slot
+/// are atomic under one lock) and `file_cache.rs` (drop-wake guard): the
+/// first caller for a key leads the HTTP request; concurrent callers
+/// subscribe and receive the leader's result — success or failure — without
+/// issuing their own request. The entry is removed when the leader finishes,
+/// so the coalescing window is exactly one in-flight request; no result is
+/// cached beyond it.
+pub(crate) struct SingleFlight<T> {
+    inflight: Arc<Mutex<HashMap<String, Arc<InflightEntry<T>>>>>,
+}
+
+impl<T> SingleFlight<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn claim(&self, key: &str) -> Claim<T> {
+        let mut inflight = self.inflight.lock().expect("inflight poisoned");
+        if let Some(entry) = inflight.get(key) {
+            Claim::Follower(entry.clone(), entry.wake.subscribe())
+        } else {
+            let (wake, _) = broadcast::channel(1);
+            let entry = Arc::new(InflightEntry {
+                wake,
+                result: Mutex::new(None),
+            });
+            inflight.insert(key.to_string(), entry.clone());
+            Claim::Leader(InflightGuard {
+                inflight: self.inflight.clone(),
+                key: key.to_string(),
+                entry,
+            })
+        }
+    }
+}
+
+impl<T: Clone> SingleFlight<T> {
+    /// Run `fetch` as the coalesced leader for `key`, or wait for the
+    /// in-flight leader's result. A leader that vanishes without publishing
+    /// (cancellation) wakes its followers, which re-claim the key.
+    pub(crate) async fn run(&self, key: &str, fetch: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        loop {
+            match self.claim(key) {
+                Claim::Leader(guard) => {
+                    let result = fetch.await;
+                    guard.publish(&result);
+                    // The guard drops here, removing the entry and waking
+                    // every follower with the published result.
+                    return result;
+                }
+                Claim::Follower(entry, mut wake) => {
+                    let _ = wake.recv().await;
+                    let published = entry.result.lock().expect("inflight result poisoned").clone();
+                    if let Some(shared) = published {
+                        return match &*shared {
+                            Ok(value) => Ok(value.clone()),
+                            Err(err) => Err(duplicate_error(err)),
+                        };
+                    }
+                    // Leader cancelled before publishing: re-claim.
+                }
+            }
+        }
+    }
+}
+
+/// The leader's slot guard. Dropping it — whether the leader returned,
+/// panicked, or was cancelled — removes the entry and wakes all followers
+/// (the `file_cache.rs` drop-wake pattern).
+struct InflightGuard<T> {
+    inflight: Arc<Mutex<HashMap<String, Arc<InflightEntry<T>>>>>,
+    key: String,
+    entry: Arc<InflightEntry<T>>,
+}
+
+impl<T: Clone> InflightGuard<T> {
+    /// Publish the leader's result for followers. The leader keeps and
+    /// returns its own original result; followers receive a copy (values
+    /// cloned, errors rebuilt via `duplicate_error`).
+    fn publish(&self, result: &Result<T>) {
+        let shared = match result {
+            Ok(value) => Ok(value.clone()),
+            Err(err) => Err(duplicate_error(err)),
+        };
+        *self.entry.result.lock().expect("inflight result poisoned") = Some(Arc::new(shared));
+    }
+}
+
+impl<T> Drop for InflightGuard<T> {
+    fn drop(&mut self) {
+        let mut inflight = match self.inflight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Only remove our own entry: the slot may have been re-claimed by a
+        // newer request after this leader finished.
+        if inflight
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry))
+        {
+            inflight.remove(&self.key);
+            let _ = self.entry.wake.send(());
+        }
+    }
+}
+
 pub struct HubApiClient {
     client: Client,
     /// Client that does NOT follow redirects — used for HEAD requests where we
@@ -317,6 +487,14 @@ pub struct HubApiClient {
     /// Optional subfolder prefix. When non-empty, all API calls transparently
     /// prepend this to outgoing paths and strip it from incoming TreeEntry paths.
     path_prefix: String,
+    /// Coalesces concurrent identical HEADs (key: full path) into one request.
+    inflight_head: SingleFlight<Option<HeadFileInfo>>,
+    /// Coalesces concurrent identical tree listings (key: directory prefix).
+    inflight_list: SingleFlight<Vec<TreeEntry>>,
+    /// Coalesces concurrent identical child probes (key: directory prefix).
+    /// Separate from `inflight_list`: a first-child probe is a different,
+    /// cheaper request whose result cannot serve a full listing.
+    inflight_children: SingleFlight<bool>,
 }
 
 /// Parse a repo ID, extracting the type from an optional prefix.
@@ -608,6 +786,9 @@ impl HubApiClient {
             source_private,
             last_modified,
             path_prefix,
+            inflight_head: SingleFlight::new(),
+            inflight_list: SingleFlight::new(),
+            inflight_children: SingleFlight::new(),
         }))
     }
 
@@ -629,6 +810,9 @@ impl HubApiClient {
             source_private: None,
             last_modified: UNIX_EPOCH,
             path_prefix: String::new(),
+            inflight_head: SingleFlight::new(),
+            inflight_list: SingleFlight::new(),
+            inflight_children: SingleFlight::new(),
         })
     }
 
@@ -903,8 +1087,14 @@ impl HubApiClient {
     }
 
     /// Fetch metadata for a single file via HEAD on the resolve endpoint.
-    /// Returns `None` if 404 (file does not exist remotely).
+    /// Returns `None` if 404 (file does not exist remotely). Concurrent
+    /// identical HEADs coalesce into one request; followers share the
+    /// leader's result.
     pub async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>> {
+        self.inflight_head.run(path, self.head_file_inner(path)).await
+    }
+
+    async fn head_file_inner(&self, path: &str) -> Result<Option<HeadFileInfo>> {
         let url = self.resolve_url(path);
         let resp = send_with_retry(|| self.auth(self.head_client.head(&url)), "head_file", true).await;
         let resp = match resp {
@@ -1444,6 +1634,9 @@ mod tests {
             source_private: None,
             last_modified: UNIX_EPOCH,
             path_prefix: prefix.to_string(),
+            inflight_head: SingleFlight::new(),
+            inflight_list: SingleFlight::new(),
+            inflight_children: SingleFlight::new(),
         }
     }
 
@@ -1853,6 +2046,141 @@ mod tests {
         let info = head_file_with_response("200 OK", "content-length: 665\r\netag: \"10c6\"\r\n").await;
         assert_eq!(info.size, Some(665));
         assert_eq!(info.etag.as_deref(), Some("10c6"));
+    }
+
+    // ── request coalescing tests ───────────────────────────────────────
+
+    /// Spawn a server that answers every request with `raw_response`, counting
+    /// requests and parking the FIRST one until the returned sender fires.
+    /// Returns (endpoint, request count, resume sender).
+    async fn coalescing_server(
+        raw_response: String,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicU32>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_count = count.clone();
+        tokio::spawn(async move {
+            let mut resume_rx = Some(resume_rx);
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                task_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = raw_response.clone();
+                let resume = resume_rx.take();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if let Some(rx) = resume {
+                        let _ = rx.await;
+                    }
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), count, resume_tx)
+    }
+
+    /// Wait until the server has seen `expected` requests (the leader's
+    /// request reaches it asynchronously while the callers are parked).
+    async fn wait_for_requests(count: &std::sync::atomic::AtomicU32, expected: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count.load(std::sync::atomic::Ordering::SeqCst) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server never saw the leader's request");
+    }
+
+    #[tokio::test]
+    async fn head_file_coalesces_concurrent_identical_requests() {
+        let (endpoint, count, resume) = coalescing_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 665\r\netag: \"10c6\"\r\nconnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        let mut client = make_test_client("", None);
+        client.endpoint = endpoint;
+
+        let mut all = Box::pin(futures::future::join_all((0..8).map(|_| client.head_file("file.txt"))));
+        // One poll parks the leader on the paused response and every follower
+        // on the coalesced wait.
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        wait_for_requests(&count, 1).await;
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "followers must not issue their own HTTP request"
+        );
+        resume.send(()).unwrap();
+        for result in all.await {
+            assert_eq!(result.unwrap().unwrap().size, Some(665));
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The entry is removed when the leader finishes: a later call is a
+        // fresh request — the window is one in-flight request, not a TTL.
+        client.head_file("file.txt").await.unwrap();
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "no result caching beyond the in-flight window"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_tree_coalesces_concurrent_identical_requests() {
+        let body = r#"[{"path":"dir/a.txt","type":"file","size":1}]"#;
+        let (endpoint, count, resume) = coalescing_server(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let mut client = make_test_client("", None);
+        client.endpoint = endpoint;
+
+        let mut all = Box::pin(futures::future::join_all((0..8).map(|_| client.list_tree("dir"))));
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        wait_for_requests(&count, 1).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        resume.send(()).unwrap();
+        for result in all.await {
+            let entries = result.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, "dir/a.txt");
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesced_head_failure_reaches_all_followers() {
+        // 403 is not retryable, so the leader issues exactly one request.
+        let (endpoint, count, resume) =
+            coalescing_server("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string())
+                .await;
+        let mut client = make_test_client("", None);
+        client.endpoint = endpoint;
+
+        let mut all = Box::pin(futures::future::join_all((0..8).map(|_| client.head_file("file.txt"))));
+        assert!(futures::poll!(all.as_mut()).is_pending());
+        wait_for_requests(&count, 1).await;
+        resume.send(()).unwrap();
+        for result in all.await {
+            let err = result.unwrap_err();
+            assert_eq!(err.status(), Some(403), "every follower gets the leader's failure");
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The failed entry was removed too: a retry issues a fresh request.
+        let err = client.head_file("file.txt").await.unwrap_err();
+        assert_eq!(err.status(), Some(403));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     // ── probe_repo tests ──────────────────────────────────────────────
