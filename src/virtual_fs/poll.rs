@@ -31,7 +31,7 @@ fn confirm_removed_dirs(failed: &mut [String], polled: &mut HashSet<String>, ent
     for path in failed.iter() {
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         if polled.contains(parent) && absent.contains(path.as_str()) {
-            info!("Remote directory deletion detected: {}", path);
+            debug!("Remote directory deletion detected: {}", path);
             polled.insert(path.clone());
         }
     }
@@ -610,7 +610,7 @@ impl super::VirtualFs {
             }
         }
         for (what, path) in applied {
-            info!("live-follow: remote {what} of {path}");
+            debug!("live-follow: remote {what} of {path}");
         }
 
         // An added/updated path must be visible on the next lookup: clear
@@ -715,7 +715,7 @@ impl super::VirtualFs {
                             size: remote.size,
                             mtime: remote.mtime.as_deref().map(crate::hub_api::mtime_from_str),
                         });
-                        info!("Remote update detected: {}", path);
+                        debug!("Remote update detected: {}", path);
                     }
                 }
                 None => {
@@ -724,7 +724,7 @@ impl super::VirtualFs {
                     // whose fetch failed or that was invalidated between cycles.
                     let parent_prefix = path.rsplit_once('/').map_or("", |(p, _)| p);
                     if polled_prefixes.contains(parent_prefix) {
-                        info!("Remote deletion detected: {}", path);
+                        debug!("Remote deletion detected: {}", path);
                         deletions.push((*ino, path.clone()));
                     }
                 }
