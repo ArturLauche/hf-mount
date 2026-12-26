@@ -267,12 +267,12 @@ pub fn save_profiles(profiles: &[Profile]) -> std::io::Result<()> {
 /// process (the app's commands and its startup reconnect run concurrently).
 static PROFILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn update_profiles<T>(f: impl FnOnce(&mut Vec<Profile>) -> T) -> std::io::Result<(T, Vec<Profile>)> {
+fn update_profiles(f: impl FnOnce(&mut Vec<Profile>)) -> std::io::Result<Vec<Profile>> {
     let _guard = PROFILES_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut profiles = load_profiles()?;
-    let result = f(&mut profiles);
+    f(&mut profiles);
     save_profiles(&profiles)?;
-    Ok((result, profiles))
+    Ok(profiles)
 }
 
 /// Insert or replace (by id) a profile.
@@ -281,11 +281,10 @@ pub fn upsert_profile(profile: Profile) -> std::io::Result<Vec<Profile>> {
         Some(existing) => *existing = profile,
         None => profiles.push(profile),
     })
-    .map(|(_, profiles)| profiles)
 }
 
 pub fn delete_profile(id: &str) -> std::io::Result<Vec<Profile>> {
-    update_profiles(|profiles| profiles.retain(|p| p.id != id)).map(|(_, profiles)| profiles)
+    update_profiles(|profiles| profiles.retain(|p| p.id != id))
 }
 
 /// Record that the saved drive `id` was mounted at `at`, changing nothing

@@ -223,7 +223,10 @@ struct Out {
 
 impl Out {
     fn json(&self, value: Value) {
-        println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("serializing a serde_json::Value is infallible")
+        );
     }
 
     fn fail(&self, error: &ErrorInfo) -> i32 {
@@ -517,7 +520,7 @@ fn stop(out: &Out, args: StopArgs) -> Result<i32, ErrorInfo> {
     let mut worst: Option<ErrorInfo> = None;
     for target in targets {
         let Some(host) = hosts.iter().find(|h| h.mounts.iter().any(|m| m.spec.target == target)) else {
-            let message = if drives::drive_exists(target.chars().next().unwrap_or('?')) {
+            let message = if drives::drive_exists(target.chars().next().expect("normalized target is never empty")) {
                 format!("{target} is not an hf-mount drive of this session")
             } else {
                 format!("nothing is mounted at {target}")
@@ -572,12 +575,7 @@ fn stop(out: &Out, args: StopArgs) -> Result<i32, ErrorInfo> {
 }
 
 fn state_label(state: MountState) -> &'static str {
-    match state {
-        MountState::Starting => "starting",
-        MountState::Mounted => "mounted",
-        MountState::Stopping => "stopping",
-        MountState::Failed => "failed",
-    }
+    state.as_str()
 }
 
 fn print_lost(lost: &LostSession) {
@@ -811,7 +809,8 @@ fn doctor(out: &Out) -> Result<i32, ErrorInfo> {
         match Connection::open(&identity.supervisor_pipe(), &identity).await {
             Ok(mut conn) => match conn.call(&Request::List).await {
                 Ok(Response::Mounts { host, mounts }) => Ok(Some((host, mounts.len()))),
-                _ => Ok(None),
+                Ok(other) => Err(client::expect_error(other).to_string()),
+                Err(e) => Err(e.to_string()),
             },
             Err(ConnectError::NotRunning) => Ok(None),
             Err(e) => Err(e.to_string()),

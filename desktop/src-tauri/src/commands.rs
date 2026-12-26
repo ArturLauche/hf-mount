@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use hf_mount::manager::config::{self, Profile, Settings};
-use hf_mount::manager::protocol::{ActivityEvent, ErrorCode, ErrorInfo, MountInfo, UnmountReport};
+use hf_mount::manager::protocol::{ActivityEvent, ErrorCode, ErrorInfo, MountInfo, UnmountReport, now_rfc3339};
 use hf_mount::manager::spec::{MountSpec, normalize_target};
 use hf_mount::windows::client;
 use hf_mount::windows::ops::{self, AccountStatus, Overview};
@@ -17,10 +17,6 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::AppState;
 
 type CmdResult<T> = Result<T, ErrorInfo>;
-
-pub(crate) fn now_rfc3339() -> String {
-    hf_mount::manager::protocol::now_rfc3339()
-}
 
 fn internal(e: impl std::fmt::Display) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::Internal, e.to_string())
@@ -100,16 +96,6 @@ async fn read_overview(app: &AppHandle, state: &AppState, reader: &mut OverviewR
         status_error: status.supervisor_error,
         foreground_unavailable: status.foreground_unavailable,
     }
-}
-
-#[tauri::command]
-pub async fn overview(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Overview> {
-    let mut reader = state.status_read.lock().await;
-    let next = read_overview(&app, &state, &mut reader).await;
-    if !state.window.visible.load(Ordering::Acquire) {
-        reader.suspend();
-    }
-    Ok(next.overview)
 }
 
 /// Always refresh from the live hosts. Only the WebView serialization and

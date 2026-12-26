@@ -432,13 +432,7 @@ impl Filesystem for FuseAdapter {
     /// Create a symbolic link.
     fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &std::path::Path, reply: ReplyEntry) {
         let link_name = os_to_str!(link_name, reply);
-        let target = match target.to_str() {
-            Some(t) => t,
-            None => {
-                reply.error(Errno::EINVAL);
-                return;
-            }
-        };
+        let target = os_to_str!(target, reply);
         match self.runtime.block_on(
             self.virtual_fs
                 .symlink(parent.0, link_name, target, 0o777, req.uid(), req.gid()),

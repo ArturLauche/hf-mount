@@ -870,9 +870,10 @@ pub fn try_build_with_runtime(
         info!("--direct-io is ignored for {} mounts", backend.name());
     }
     if options.flush_interval_ms > 0 && (!advanced_writes || options.overlay) {
-        panic!(
-            "--flush-interval-ms requires --advanced-writes and no --overlay: streaming writes commit on close only, overlay writes never reach the Hub"
-        );
+        return Err(SetupError::new(
+            InvalidOptions,
+            "--flush-interval-ms requires --advanced-writes and no --overlay: streaming writes commit on close only, overlay writes never reach the Hub",
+        ));
     }
 
     let backend_name = backend.name();
@@ -959,7 +960,7 @@ pub fn try_build_with_runtime(
             flush_interval: std::time::Duration::from_millis(options.flush_interval_ms),
             flush_shutdown_timeout: std::time::Duration::from_millis(options.flush_shutdown_timeout_ms),
             read_fetch_timeout: std::time::Duration::from_millis(options.read_fetch_timeout_ms),
-            read_ahead_bytes: options.read_ahead_mb * 1_048_576,
+            read_ahead_bytes: options.read_ahead_mb.saturating_mul(1_048_576),
             // NFS clients use inode numbers as stable file IDs; evicting an
             // inode the client still holds would surface as NFS3ERR_STALE on
             // its next RPC. The eviction safety hooks (forget / inval_entry)
@@ -1031,21 +1032,18 @@ pub fn raise_fd_limit() {}
 /// errors during large batch operations. Most FUSE/NFS filesystems do this.
 #[cfg(unix)]
 pub fn raise_fd_limit() {
-    #[cfg(unix)]
-    {
-        const TARGET_NOFILE: u64 = 65536;
-        let mut rlim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: rlim is a plain C struct, getrlimit/setrlimit are standard POSIX.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 || rlim.rlim_cur >= TARGET_NOFILE {
-            return;
-        }
-        rlim.rlim_cur = TARGET_NOFILE.min(rlim.rlim_max);
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } != 0 {
-            eprintln!("warning: failed to raise file descriptor limit to {TARGET_NOFILE}");
-        }
+    const TARGET_NOFILE: u64 = 65536;
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: rlim is a plain C struct, getrlimit/setrlimit are standard POSIX.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 || rlim.rlim_cur >= TARGET_NOFILE {
+        return;
+    }
+    rlim.rlim_cur = TARGET_NOFILE.min(rlim.rlim_max);
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } != 0 {
+        eprintln!("warning: failed to raise file descriptor limit to {TARGET_NOFILE}");
     }
 }
 

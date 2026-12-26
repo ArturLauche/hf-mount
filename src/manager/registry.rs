@@ -651,7 +651,14 @@ impl Registry {
     pub fn remove_journal(&self) {
         if let Some(path) = &self.journal {
             let mut written = lock(&self.journal_written);
-            let _ = std::fs::remove_file(path);
+            // Best effort: a leftover journal is reported as a crash session on
+            // the next start, so surface failures instead of ignoring them.
+            // NotFound means the goal (no leftover journal) is already met.
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!("could not remove session journal {}: {e}", path.display()),
+            }
             *written = None;
             self.journal_retry.store(false, Ordering::Relaxed);
         }
@@ -659,12 +666,7 @@ impl Registry {
 }
 
 fn state_word(state: MountState) -> &'static str {
-    match state {
-        MountState::Starting => "starting",
-        MountState::Mounted => "mounted",
-        MountState::Stopping => "stopping",
-        MountState::Failed => "failed",
-    }
+    state.as_str()
 }
 
 fn fmt_target(target: Option<&str>) -> String {

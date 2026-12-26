@@ -3725,13 +3725,7 @@ fn poll_drops_listing_with_vanished_subdirectory() {
         vfs.readdir(main.ino).await.unwrap();
         hub.remove_file("main/de/_toctree.yml");
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         let names: Vec<String> = vfs
             .readdir(main.ino)
@@ -3770,13 +3764,7 @@ fn poll_skips_unloaded_directories() {
         }
 
         // Simulate a poll cycle (same as poll_remote_changes: list each loaded prefix).
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // Dir "a" should still NOT have children_loaded set (unchanged).
         // Root should still be loaded (not invalidated).
@@ -3810,13 +3798,7 @@ fn poll_invalidates_loaded_dir_with_new_file() {
         // Add a new file remotely.
         hub.add_file("new.txt", 50, Some("h2"), None);
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // Root should be invalidated because it's loaded and has a new file.
         assert!(
@@ -3842,13 +3824,7 @@ fn poll_detects_file_update_in_loaded_dir() {
         // Simulate remote update: same path, new hash and size.
         hub.add_file("data.txt", 99, Some("new_hash"), None);
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         let inodes = vfs.inode_table.read().unwrap();
         let entry = inodes.get(ino).unwrap();
@@ -3885,13 +3861,7 @@ fn poll_calls_invalidator_for_updated_file() {
         // Remote update: same path, new hash and size.
         hub.add_file("data.txt", 99, Some("new_hash"), None);
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         let calls = invalidated.lock().unwrap();
         assert!(
@@ -3918,13 +3888,7 @@ fn poll_detects_file_deletion_in_loaded_dir() {
         // Remove the file remotely.
         hub.remove_file("ephemeral.txt");
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // ephemeral.txt should be gone, keeper.txt should remain.
         assert_eq!(vfs.lookup(ROOT_INODE, "ephemeral.txt").await.unwrap_err(), libc::ENOENT);
@@ -3952,13 +3916,7 @@ fn poll_skips_deletion_with_open_handles() {
         hub.remove_file("open.txt");
         hub.remove_file("closed.txt");
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // closed.txt should be deleted (no open handles)
         assert_eq!(vfs.lookup(ROOT_INODE, "closed.txt").await.unwrap_err(), libc::ENOENT);
@@ -4016,13 +3974,7 @@ fn poll_deletion_uses_attr_only_for_open_handles() {
         hub.remove_file("open.txt");
         hub.remove_file("closed.txt");
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // Snapshot (releasing the lock) so the guard isn't held across the await below.
         let recorded = calls.lock().unwrap().clone();
@@ -4082,13 +4034,7 @@ fn poll_update_uses_attr_only_for_open_handles() {
         hub.add_file("open.txt", 99, Some("new_a"), None);
         hub.add_file("closed.txt", 99, Some("new_b"), None);
 
-        let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
-        let mut remote = Vec::new();
-        for prefix in &prefixes {
-            remote.extend(hub.list_tree(prefix).await.unwrap());
-        }
-        let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
-        VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+        run_poll_round(&hub, &vfs).await;
 
         // Snapshot (releasing the lock) so the guard isn't held across the await below.
         let recorded = calls.lock().unwrap().clone();
@@ -6900,6 +6846,18 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
+/// Simulate one poll round: list every loaded dir prefix from the Hub and
+/// apply the diff, mirroring `poll_remote_changes`.
+async fn run_poll_round(hub: &MockHub, vfs: &VirtualFs) {
+    let prefixes = vfs.inode_table.read().unwrap().loaded_dir_prefixes();
+    let mut remote = Vec::new();
+    for prefix in &prefixes {
+        remote.extend(hub.list_tree(prefix).await.unwrap());
+    }
+    let polled: std::collections::HashSet<String> = prefixes.into_iter().collect();
+    VirtualFs::apply_poll_diff(remote, &polled, &vfs.inode_table, &vfs.negative_cache, &vfs.invalidator);
+}
+
 /// A delete batch sent to the Hub still counts as pending until the Hub
 /// answers, so a volume flush or an unmount does not see "nothing left".
 #[test]
@@ -8469,13 +8427,7 @@ fn pending_uploads_track_dirty_files_until_flushed() {
         vfs.release(fh).await.unwrap();
 
         // Debounce is 100 ms in tests; wait for the commit.
-        for _ in 0..100 {
-            if !vfs.is_dirty(attr.ino) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!vfs.is_dirty(attr.ino), "flush never committed");
+        assert!(eventually(|| !vfs.is_dirty(attr.ino)).await, "flush never committed");
         assert_eq!(vfs.pending_uploads(), PendingUploads::default());
         assert_eq!(vfs.take_flush_error(attr.ino), None);
     });
@@ -8553,13 +8505,7 @@ fn committed_file_survives_revalidating_lookup() {
         let (attr, fh) = vfs.create(ROOT_INODE, "fresh.txt", 0o644, 0, 0, None).await.unwrap();
         write_blocking(&vfs, attr.ino, fh, 0, b"committed bytes").await.unwrap();
         vfs.release(fh).await.unwrap();
-        for _ in 0..100 {
-            if !vfs.is_dirty(attr.ino) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!vfs.is_dirty(attr.ino));
+        assert!(eventually(|| !vfs.is_dirty(attr.ino)).await);
         let again = vfs.lookup(ROOT_INODE, "fresh.txt").await.unwrap();
         assert_eq!(again.size, 15);
         let fh = vfs.open(again.ino, false, false, None).await.unwrap();

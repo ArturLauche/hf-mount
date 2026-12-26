@@ -115,6 +115,17 @@ pub enum MountState {
     Failed,
 }
 
+impl MountState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MountState::Starting => "starting",
+            MountState::Mounted => "mounted",
+            MountState::Stopping => "stopping",
+            MountState::Failed => "failed",
+        }
+    }
+}
+
 /// Live counters for a mount. Only measured values; nothing estimated.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MountStats {

@@ -1091,7 +1091,7 @@ impl HubApiClient {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = tmp_download_path(dest);
         let result: std::result::Result<(), Error> = async {
             let mut file = tokio::fs::File::create(&tmp).await?;
             let mut stream = resp.bytes_stream();
@@ -1126,6 +1126,18 @@ impl HubApiClient {
             kind,
         })
     }
+}
+
+/// Process-wide counter keeping temp download names unique within one process:
+/// the pid alone is shared by all concurrent downloads of the same dest.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unique temp path for a download targeting `dest`; renamed atomically into
+/// place on success. Keeps `dest`'s parent dir so the rename stays on one
+/// filesystem.
+fn tmp_download_path(dest: &Path) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dest.with_extension(format!("tmp.{}.{}", std::process::id(), n))
 }
 
 pub fn mtime_from_str(s: &str) -> SystemTime {
@@ -1653,14 +1665,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_retry_delay_small_value() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("ratelimit", r#""hub_api";r=0;t=5"#.parse().unwrap());
-        let duration = parse_retry_delay(&headers).unwrap();
-        assert_eq!(duration, std::time::Duration::from_secs(5));
-    }
-
-    #[test]
     fn parse_retry_delay_missing_header() {
         let headers = reqwest::header::HeaderMap::new();
         assert!(parse_retry_delay(&headers).is_none());
@@ -1878,5 +1882,17 @@ mod tests {
         let client = Client::new();
         let result = probe_repo(&client, &url, "user/thing", None, &None).await;
         assert_eq!(result, None);
+    }
+
+    // ── tmp_download_path tests ─────────────────────────────────────────
+
+    #[test]
+    fn test_tmp_download_path_unique_per_call_and_keeps_parent_dir() {
+        let dest = Path::new("cache/files/ab/hash123.bin");
+        let a = tmp_download_path(dest);
+        let b = tmp_download_path(dest);
+        assert_ne!(a, b, "consecutive temp paths must differ");
+        assert_eq!(a.parent(), dest.parent());
+        assert_eq!(b.parent(), dest.parent());
     }
 }

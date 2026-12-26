@@ -31,8 +31,6 @@ const PLACEHOLDER: Record<SourceType, string> = {
   bucket: "your-name/bucket-name",
 };
 
-export { defaultLetter } from "../lib/drives";
-
 interface NewDriveProps {
   open: boolean;
   onOpenChange: (o: boolean) => void;

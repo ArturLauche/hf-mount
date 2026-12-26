@@ -102,7 +102,6 @@ pub struct MockHub {
     head_fail: AtomicBool,
     download_fail: AtomicBool,
     source: SourceKind,
-    default_mtime: SystemTime,
     list_tree_calls: AtomicU32,
     head_file_calls: AtomicU32,
     probe_revision_calls: AtomicU32,
@@ -127,7 +126,6 @@ pub struct MockHub {
     commit_sink: Mutex<Option<Arc<MockXet>>>,
 }
 
-#[allow(dead_code)]
 impl MockHub {
     fn with_source(source: SourceKind) -> Arc<Self> {
         Arc::new(Self {
@@ -143,7 +141,6 @@ impl MockHub {
             head_fail: AtomicBool::new(false),
             download_fail: AtomicBool::new(false),
             source,
-            default_mtime: UNIX_EPOCH,
             list_tree_calls: AtomicU32::new(0),
             head_file_calls: AtomicU32::new(0),
             probe_revision_calls: AtomicU32::new(0),
@@ -461,7 +458,7 @@ impl HubOps for MockHub {
     }
 
     fn default_mtime(&self) -> SystemTime {
-        self.default_mtime
+        UNIX_EPOCH
     }
 
     fn source(&self) -> &SourceKind {

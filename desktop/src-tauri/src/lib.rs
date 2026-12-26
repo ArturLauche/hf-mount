@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use hf_mount::manager::config;
-use hf_mount::manager::protocol::ErrorCode;
+use hf_mount::manager::protocol::{ErrorCode, now_rfc3339};
 use hf_mount::windows::client::LostSession;
 use hf_mount::windows::ops;
 use hf_mount::windows::pipe::Identity;
@@ -176,7 +176,7 @@ async fn reconnect_saved_drives(app: AppHandle) {
         match ops::mount(&state.identity, &cli, profile.spec.clone(), credential).await {
             // The mount can take minutes; the drive may have been edited or
             // deleted meanwhile, so only its "last mounted" time is updated.
-            Ok(_) => match config::mark_profile_mounted(&profile.id, &commands::now_rfc3339()) {
+            Ok(_) => match config::mark_profile_mounted(&profile.id, &now_rfc3339()) {
                 Ok(true) => {}
                 Ok(false) => tracing::info!(
                     "{} was removed from the saved drives while mounting",
@@ -225,7 +225,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             window::ui_listener_ready,
             commands::hide_main,
-            commands::overview,
             commands::overview_since,
             commands::start_mount,
             commands::stop_mount,

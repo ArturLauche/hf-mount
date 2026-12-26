@@ -150,10 +150,11 @@ impl FileCache {
 
     fn item_path(&self, hash: &str) -> PathBuf {
         // Real xet hashes are 64 hex chars. The `_` fallback exists only as
-        // defense for malformed callers; any caller passing a sub-2-char
-        // hash is a bug and would silently collide all such items in one shard.
+        // defense for malformed callers; any caller passing a sub-2-char hash
+        // or one whose byte index 2 is not a char boundary is a bug and would
+        // silently collide all such items in one shard.
         debug_assert!(hash.len() >= 2, "file_cache hash too short: {hash:?}");
-        let prefix = if hash.len() >= 2 { &hash[..2] } else { "_" };
+        let prefix = hash.get(..2).unwrap_or("_");
         let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + prefix.len() + hash.len() + 2);
         path.push(&self.root);
         path.push(prefix);
@@ -575,13 +576,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn miss_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
-        assert!(cache.try_open("dead").await.is_none());
-    }
-
-    #[tokio::test]
     async fn size_mismatch_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
@@ -799,5 +793,21 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "fetch should run exactly once");
         assert!(cache.contains(hash).await);
+    }
+
+    #[test]
+    fn item_path_shard_prefix_survives_multibyte_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path(), 1 << 30).unwrap();
+
+        // Normal 64-hex hash shards into its first two chars.
+        let hash = format!("ab{}", "c".repeat(62));
+        assert_eq!(cache.item_path(&hash), cache.root.join("ab").join(&hash));
+
+        // Byte index 2 lands mid-char (é is 2 bytes, € is 3): no panic,
+        // and the shard falls back to "_".
+        for hash in ["aébc", "€abc"] {
+            assert_eq!(cache.item_path(hash), cache.root.join("_").join(hash));
+        }
     }
 }

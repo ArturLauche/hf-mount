@@ -979,13 +979,17 @@ mod tests {
         client.get_reconstruction(&overflow_hash, r).await.unwrap();
         assert_eq!(inner_impl.call_count((overflow_hash, r)), 1);
 
-        // Most full plans should still be cached (only one was evicted).
-        // hash_for(1) should survive since eviction picks an arbitrary entry.
+        // Only one full plan was evicted — the LRU victim, hash_for(0)
+        // (inserted first, never re-accessed) — so hash_for(1) must still be
+        // cached: a hit adds no CAS call, proving the other full plans were
+        // not cleared.
         let total_before = inner_impl.total_calls();
         client.get_reconstruction(&hash_for(1), None).await.unwrap();
-        // It's either still cached (1 call total) or was the evicted victim (refetched).
-        // Either way, the important thing is we didn't clear ALL full plans.
-        assert!(inner_impl.total_calls() <= total_before + 1);
+        assert_eq!(
+            inner_impl.total_calls(),
+            total_before,
+            "eviction must not clear full plans other than the LRU victim"
+        );
     }
 
     #[tokio::test(start_paused = true)]

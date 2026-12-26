@@ -679,8 +679,10 @@ impl super::VirtualFs {
             path: Arc<str>,
             hash: Option<String>,
             etag: Option<String>,
-            size: u64,
-            mtime: SystemTime,
+            // Absent fields keep the inode's current value, mirroring the
+            // merge_remote_file semantics of the live-follow path.
+            size: Option<u64>,
+            mtime: Option<SystemTime>,
         }
         let mut updates = Vec::new();
         let mut deletions = Vec::new();
@@ -694,27 +696,24 @@ impl super::VirtualFs {
                 Some(remote) => {
                     let remote_hash = remote.xet_hash.as_deref();
                     let remote_oid = remote.oid.as_deref();
-                    let remote_size = remote.size.unwrap_or(0);
                     // Detect changes via xet_hash (preferred) or oid (= etag).
                     let changed = if local_hash.is_some() || remote_hash.is_some() {
                         remote_hash != local_hash.as_deref()
                     } else {
                         remote_oid != local_etag.as_deref()
                     };
+                    // An absent size means "keep the current value", never 0:
+                    // only a present size can differ from the inode's.
+                    let size_changed = remote.size.is_some_and(|size| size != *local_size);
 
-                    if changed || remote_size != *local_size {
-                        let mtime = remote
-                            .mtime
-                            .as_deref()
-                            .map(crate::hub_api::mtime_from_str)
-                            .unwrap_or(SystemTime::now());
+                    if changed || size_changed {
                         updates.push(Update {
                             ino: *ino,
                             path: path.clone(),
                             hash: remote_hash.map(|s| s.to_string()),
                             etag: remote_oid.map(|s| s.to_string()),
-                            size: remote_size,
-                            mtime,
+                            size: remote.size,
+                            mtime: remote.mtime.as_deref().map(crate::hub_api::mtime_from_str),
                         });
                         info!("Remote update detected: {}", path);
                     }
@@ -749,7 +748,14 @@ impl super::VirtualFs {
                 if !at_path(&inode_table, update.ino, &update.path) {
                     continue;
                 }
-                if inode_table.update_remote_file(update.ino, update.hash, update.etag, update.size, update.mtime) {
+                // Absent size/mtime keep the inode's current values, read
+                // under the write lock so nothing applied since the snapshot
+                // is overwritten.
+                let (size, mtime) = match inode_table.get(update.ino) {
+                    Some(entry) => (update.size.unwrap_or(entry.size), update.mtime.unwrap_or(entry.mtime)),
+                    None => continue,
+                };
+                if inode_table.update_remote_file(update.ino, update.hash, update.etag, size, mtime) {
                     queue_file_invalidation(&inode_table, update.ino, &mut inos_to_invalidate);
                 }
             }
