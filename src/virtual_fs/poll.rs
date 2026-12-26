@@ -206,6 +206,10 @@ impl super::VirtualFs {
         // statuses); reset as soon as we see a successful round.
         let mut backoff = Backoff::new(interval);
         let mut last_listing_generation = None;
+        // High-water mark of listing generations reconciled at the pinned
+        // commit. Advanced only on complete rounds; used to skip prefixes
+        // whose listing predates the checkpoint when the SHA is unchanged.
+        let mut checkpoint_generation: u64 = 0;
         loop {
             tokio::time::sleep(backoff.delay()).await;
 
@@ -251,6 +255,16 @@ impl super::VirtualFs {
             };
 
             let commit = revision.as_deref().filter(|_| is_repo);
+            // When the probe returned the checkpointed revision but the
+            // generation gate failed, only directories listed after the
+            // checkpoint can hold unreconciled state; skip the rest.
+            // `None` = full fan-out (SHA moved, probe failed, first round).
+            let generation_checkpoint = if is_repo && revision.is_some() && last_revision.as_ref() == revision.as_ref()
+            {
+                Some(checkpoint_generation)
+            } else {
+                None
+            };
             let round = Self::poll_round(
                 &hub_client,
                 &inodes,
@@ -258,12 +272,16 @@ impl super::VirtualFs {
                 &invalidator,
                 listing_concurrency,
                 commit,
+                generation_checkpoint,
             )
             .await;
             // A partial round may already have applied some changes. Neither
             // the old nor the new revision describes that view. Retry even if
             // the ref stays put (or moves back to its previous commit).
             last_revision = if round.complete { revision } else { None };
+            if round.complete && is_repo {
+                checkpoint_generation = listing_generation.unwrap_or(0);
+            }
             // A directory loaded after this snapshot needs its own pinned round.
             last_listing_generation = listing_generation;
             if round.saw_backoff_status {
@@ -281,6 +299,13 @@ impl super::VirtualFs {
 
     /// One full reconcile round: list every loaded directory prefix and diff
     /// the result against the inode table.
+    ///
+    /// When `generation_checkpoint` is `Some` (repo mode, pinned commit
+    /// unchanged since the last complete round), only directories whose last
+    /// listing was installed after that generation are listed; at an
+    /// unchanged SHA a re-list of an older prefix hits an immutable commit
+    /// the previous complete round already reconciled — a byte-identical
+    /// response. `None` lists every loaded prefix.
     pub(super) async fn poll_round(
         hub_client: &Arc<dyn HubOps>,
         inodes: &Arc<RwLock<InodeTable>>,
@@ -288,11 +313,18 @@ impl super::VirtualFs {
         invalidator: &Invalidator,
         listing_concurrency: usize,
         repo_commit: Option<&str>,
+        generation_checkpoint: Option<u64>,
     ) -> PollRound {
         // Only poll directories the user has actually visited (children_loaded).
         // This avoids fetching the entire tree for large repos where most
         // directories have never been accessed.
-        let prefixes = inodes.read().expect("inodes poisoned").loaded_dir_prefixes();
+        let prefixes = {
+            let table = inodes.read().expect("inodes poisoned");
+            match generation_checkpoint {
+                Some(checkpoint) => table.loaded_dir_prefixes_since(checkpoint),
+                None => table.loaded_dir_prefixes(),
+            }
+        };
         if repo_commit.is_some() && prefixes.is_empty() {
             // The first poll can race root preloading. An empty round cannot
             // certify the mutable-ref listing that is still in flight.
@@ -337,6 +369,15 @@ impl super::VirtualFs {
         // A failed prefix that wasn't confirmed deleted leaves its files
         // unreconciled this round.
         let complete = failed_prefixes.iter().all(|p| polled_prefixes.contains(p));
+        // Tradeoff documented: a prefix confirmed deleted by
+        // `confirm_removed_dirs` (marked polled without a successful listing)
+        // keeps its old `listed_generation` stamp. Under the generation
+        // filter it is not re-listed until the user re-loads it or the SHA
+        // moves — previously every generation-changing round re-listed it
+        // (self-healing). Accepted because a correct confirmation means the
+        // directory is gone (re-listing would fail identically), and a false
+        // confirmation requires a parent listing that omitted a live child,
+        // which self-heals on the next user-driven load or SHA move.
         Self::apply_poll_diff(all_entries, &polled_prefixes, inodes, negative_cache, invalidator);
         PollRound {
             saw_backoff_status,
@@ -406,6 +447,7 @@ impl super::VirtualFs {
                                 negative_cache,
                                 invalidator,
                                 listing_concurrency,
+                                None,
                                 None,
                             )
                             .await;
