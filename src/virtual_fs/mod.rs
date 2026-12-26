@@ -2769,7 +2769,7 @@ impl VirtualFs {
             );
         }
 
-        info!(
+        debug!(
             "Committed file: {} (hash={}, size={})",
             full_path,
             file_info.hash(),
@@ -3145,7 +3145,7 @@ impl VirtualFs {
         if inodes.lookup_child(newparent, newname).is_some() {
             return Err(libc::EEXIST);
         }
-        info!("Linked {} -> {} (server-side copy)", source.path, new_full_path);
+        debug!("Linked {} -> {} (server-side copy)", source.path, new_full_path);
         let new_ino = inodes.insert(
             newparent,
             newname.to_string(),
@@ -3339,7 +3339,7 @@ impl VirtualFs {
             self.staging.drop_locked(ino).await;
         }
 
-        info!("Deleted file: {}", full_path);
+        debug!("Deleted file: {}", full_path);
         Ok(())
     }
 
