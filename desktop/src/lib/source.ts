@@ -55,7 +55,7 @@ export function parseSourceInput(raw: string): ParsedSource {
   }
 
   const parts = text.split("/").filter((p) => p.length > 0);
-  let idParts = parts.slice(0, 2);
+  const idParts = parts.slice(0, 2);
   let rest = parts.slice(2);
   // Hub browser URLs: <id>/tree/<rev>/<path> or <id>/blob/<rev>/<path>
   if ((rest[0] === "tree" || rest[0] === "blob" || rest[0] === "resolve") && rest.length >= 2) {
@@ -63,7 +63,6 @@ export function parseSourceInput(raw: string): ParsedSource {
     rest = rest.slice(2);
   }
   if (rest.length > 0) subfolder = rest.map(safeDecode).join("/");
-  if (idParts.length === 1 && parts.length === 1) idParts = [parts[0]!];
   return { source_type, id: idParts.join("/"), subfolder, revision };
 }
 

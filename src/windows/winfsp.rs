@@ -123,7 +123,7 @@ pub fn install_dir() -> Option<PathBuf> {
     }
     let units = (size as usize / 2).saturating_sub(1);
     let dir = String::from_utf16(&buf[..units]).ok()?;
-    let dir = PathBuf::from(dir.trim_end_matches('\0'));
+    let dir = PathBuf::from(dir);
     (!dir.as_os_str().is_empty()).then_some(dir)
 }
 

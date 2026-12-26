@@ -3806,7 +3806,6 @@ impl VirtualFs {
                 .expect("inodes poisoned")
                 .retire_rename_deletes(&ops);
         }
-        debug!("rename_remote: success");
         Ok(true)
     }
 

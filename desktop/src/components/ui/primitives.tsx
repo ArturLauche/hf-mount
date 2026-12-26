@@ -52,30 +52,6 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   );
 });
 
-export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: string }>(function IconButton(
-  { label, className, size = "md", variant = "ghost", children, ...rest },
-  ref,
-) {
-  return (
-    <Tooltip content={label}>
-      <button
-        ref={ref}
-        type="button"
-        aria-label={label}
-        className={cn(
-          base,
-          variants[variant],
-          size === "sm" ? "size-8 rounded-[10px]" : "size-9 rounded-[var(--radius-control)]",
-          className,
-        )}
-        {...rest}
-      >
-        {children}
-      </button>
-    </Tooltip>
-  );
-});
-
 export function Card({ className, children, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
@@ -286,14 +262,5 @@ export function Kbd({ children }: { children: ReactNode }) {
     <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-[6px] border border-border bg-surface-2 px-1 font-mono text-[11px] text-fg-3">
       {children}
     </kbd>
-  );
-}
-
-export function SectionTitle({ children, action }: { children: ReactNode; action?: ReactNode }) {
-  return (
-    <div className="mb-2 flex items-center justify-between">
-      <h2 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-fg-3">{children}</h2>
-      {action}
-    </div>
   );
 }

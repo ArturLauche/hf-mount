@@ -180,17 +180,13 @@ impl FlushManager {
     /// Cancel a queued delete (e.g. when a new file is created at the same path).
     pub(crate) fn cancel_delete(&self, path: &str) {
         let mut q = self.pending_deletes.lock().expect("pending_deletes poisoned");
-        if !q.queued.is_empty() {
-            q.queued.retain(|p| p != path);
-        }
+        q.queued.retain(|p| p != path);
     }
 
     /// Cancel all queued deletes under a directory prefix (e.g. `rm -rf dir && mv newdir dir`).
     pub(crate) fn cancel_delete_prefix(&self, prefix: &str) {
         let mut q = self.pending_deletes.lock().expect("pending_deletes poisoned");
-        if !q.queued.is_empty() {
-            q.queued.retain(|p| !p.starts_with(prefix));
-        }
+        q.queued.retain(|p| !p.starts_with(prefix));
     }
 
     /// Flush all queued remote deletes in a single batch API call.

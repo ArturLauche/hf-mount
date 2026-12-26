@@ -130,6 +130,101 @@ fn invalidating_misses_respects_directory_boundaries() {
     }
 }
 
+/// A listing entry that omits `size` means "keep the current value" (the
+/// `merge_remote_file` semantics of the live-follow path), never 0.
+#[test]
+fn poll_diff_absent_size_keeps_the_inode_size() {
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let mut table = InodeTable::new(false);
+    let ino = table.insert(
+        ROOT_INODE,
+        "file".into(),
+        "file".into(),
+        InodeKind::File,
+        5,
+        mtime,
+        Some("h1".into()),
+        0o644,
+        1000,
+        1000,
+    );
+    let inodes = Arc::new(RwLock::new(table));
+    let negative = Arc::new(RwLock::new(HashMap::new()));
+    let invalidator = Invalidator::default();
+    let polled = HashSet::from([String::new()]);
+    let entry = |hash: &str| TreeEntry {
+        path: "file".into(),
+        entry_type: "file".into(),
+        size: None,
+        xet_hash: Some(hash.into()),
+        oid: None,
+        mtime: None,
+    };
+
+    // Unchanged hash: the absent size must not compare as 0 and push an
+    // update that zeroes the inode.
+    VirtualFs::apply_poll_diff(vec![entry("h1")], &polled, &inodes, &negative, &invalidator);
+    {
+        let table = inodes.read().unwrap();
+        let file = table.get(ino).unwrap();
+        assert_eq!(file.size, 5);
+        assert_eq!(file.xet_hash.as_deref(), Some("h1"), "no update was due");
+    }
+
+    // Changed hash: the update applies but carries the current size.
+    VirtualFs::apply_poll_diff(vec![entry("h2")], &polled, &inodes, &negative, &invalidator);
+    let table = inodes.read().unwrap();
+    let file = table.get(ino).unwrap();
+    assert_eq!(file.xet_hash.as_deref(), Some("h2"), "the update itself applied");
+    assert_eq!(file.size, 5, "an absent size keeps the current value");
+}
+
+/// A listing entry that omits `mtime` keeps the inode's mtime instead of
+/// resetting it to now.
+#[test]
+fn poll_diff_absent_mtime_keeps_the_inode_mtime() {
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let mut table = InodeTable::new(false);
+    let ino = table.insert(
+        ROOT_INODE,
+        "file".into(),
+        "file".into(),
+        InodeKind::File,
+        5,
+        mtime,
+        Some("h1".into()),
+        0o644,
+        1000,
+        1000,
+    );
+    let inodes = Arc::new(RwLock::new(table));
+    let negative = Arc::new(RwLock::new(HashMap::new()));
+    let invalidator = Invalidator::default();
+    let polled = HashSet::from([String::new()]);
+
+    // The hash changed, so an update is due; the absent mtime must not
+    // reset the inode's mtime to now.
+    VirtualFs::apply_poll_diff(
+        vec![TreeEntry {
+            path: "file".into(),
+            entry_type: "file".into(),
+            size: Some(5),
+            xet_hash: Some("h2".into()),
+            oid: None,
+            mtime: None,
+        }],
+        &polled,
+        &inodes,
+        &negative,
+        &invalidator,
+    );
+    let table = inodes.read().unwrap();
+    let file = table.get(ino).unwrap();
+    assert_eq!(file.xet_hash.as_deref(), Some("h2"), "the update itself applied");
+    assert_eq!(file.mtime, mtime, "an absent mtime keeps the current value");
+    assert_eq!(file.size, 5);
+}
+
 #[tokio::test(start_paused = true)]
 async fn incomplete_rounds_back_off_and_retry_the_same_revision() {
     use crate::test_mocks::MockHub;

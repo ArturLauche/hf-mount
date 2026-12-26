@@ -178,7 +178,7 @@ pub async fn seed_deep_tree(hub: &Arc<hf_mount::hub_api::HubApiClient>, tmp_dir_
     ("a/b/c/d/payload.txt".to_string(), PAYLOAD)
 }
 
-/// Create a bucket on the Hub. Ignores 409 (already exists).
+/// Ignores 409 (already exists).
 pub async fn create_bucket(endpoint: &str, token: &str, bucket_id: &str) {
     let resp = Client::new()
         .post(format!("{}/api/buckets/{}", endpoint, bucket_id))
@@ -197,7 +197,6 @@ pub async fn create_bucket(endpoint: &str, token: &str, bucket_id: &str) {
     }
 }
 
-/// Delete a bucket from the Hub.
 pub async fn delete_bucket(endpoint: &str, token: &str, bucket_id: &str) {
     // Bounded timeout so BucketGuard's Drop can't block the test thread
     // indefinitely if the Hub is slow or unreachable.
@@ -228,7 +227,6 @@ pub async fn delete_bucket(endpoint: &str, token: &str, bucket_id: &str) {
     }
 }
 
-/// Get the username for the current token.
 pub async fn whoami(endpoint: &str, token: &str) -> String {
     let resp = Client::new()
         .get(format!("{}/api/whoami-v2", endpoint))
@@ -262,7 +260,6 @@ pub async fn build_write_config(hub: &Arc<hf_mount::hub_api::HubApiClient>) -> A
     )
 }
 
-/// Upload files to CAS in one upload session.
 pub async fn upload_files(config: Arc<TranslatorConfig>, staged_paths: &[PathBuf]) -> Vec<XetFileInfo> {
     let upload_session = FileUploadSession::new(config)
         .await
@@ -276,7 +273,6 @@ pub async fn upload_files(config: Arc<TranslatorConfig>, staged_paths: &[PathBuf
     file_infos
 }
 
-/// Upload a single file to CAS via an upload session.
 pub async fn upload_file(config: Arc<TranslatorConfig>, staged_path: &Path) -> XetFileInfo {
     upload_files(config, &[staged_path.to_path_buf()])
         .await

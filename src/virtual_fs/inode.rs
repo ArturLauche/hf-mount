@@ -1185,9 +1185,9 @@ impl InodeTable {
     }
 
     /// Recursively update full_path and path_to_inode for an inode and all its descendants.
-    /// Used after a rename to keep the path mappings consistent.
-    /// Hard-linked inodes whose full_path doesn't match their expected position in the tree
-    /// are skipped (they belong elsewhere and their canonical path must not be rewritten).
+    /// Used after a rename to keep the path mappings consistent. The rewrite is
+    /// unconditional; hard links need no skip because each link gets its own inode
+    /// (a server-side copy, see `link` in fuse.rs), so no inode sits under two paths.
     pub fn update_subtree_paths(&mut self, inode: u64, new_full_path: String) {
         if let Some(entry) = self.inodes.get(&inode) {
             let old_path: Arc<str> = entry.full_path.clone();
@@ -1809,7 +1809,7 @@ mod tests {
         assert_eq!(table.get_dir_ino(""), Some(ROOT_INODE));
 
         // Insert a file — should NOT be returned by get_dir_ino
-        let file_ino = table.insert(
+        table.insert(
             ROOT_INODE,
             "file.txt".to_string(),
             "file.txt".to_string(),
@@ -1840,8 +1840,6 @@ mod tests {
 
         // Non-existent path
         assert!(table.get_dir_ino("nope").is_none());
-
-        let _ = file_ino;
     }
 
     #[test]
@@ -1966,40 +1964,6 @@ mod tests {
 
         // Invalidating non-existent inode is a no-op
         table.invalidate_children(9999);
-    }
-
-    #[test]
-    fn test_pending_deletes() {
-        let mut table = InodeTable::new(false);
-
-        let ino = table.insert(
-            ROOT_INODE,
-            "file.txt".to_string(),
-            "file.txt".to_string(),
-            InodeKind::File,
-            10,
-            UNIX_EPOCH,
-            Some("hash".to_string()),
-            0o644,
-            0,
-            0,
-        );
-
-        // Initially empty
-        assert!(table.get(ino).unwrap().pending_deletes.is_empty());
-
-        // Simulate rename recording old path
-        table
-            .get_mut(ino)
-            .unwrap()
-            .pending_deletes
-            .push("old_path.txt".to_string());
-
-        assert_eq!(table.get(ino).unwrap().pending_deletes, vec!["old_path.txt"]);
-
-        // Clear after flush
-        table.get_mut(ino).unwrap().pending_deletes.clear();
-        assert!(table.get(ino).unwrap().pending_deletes.is_empty());
     }
 
     #[test]

@@ -2,7 +2,8 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { NewDriveDialog, defaultLetter } from "./components/NewDriveDialog";
+import { NewDriveDialog } from "./components/NewDriveDialog";
+import { defaultLetter } from "./lib/drives";
 import * as RadixTooltip from "@radix-ui/react-tooltip";
 import type { Profile } from "./lib/types";
 

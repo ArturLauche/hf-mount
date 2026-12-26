@@ -1704,6 +1704,25 @@ mod tests {
         )
     }
 
+    /// Like `reader_for`, but the reader shares `budget` instead of getting a fresh one.
+    fn reader_for_with_budget(
+        xet: &Arc<MockXet>,
+        content: &[u8],
+        forward_only: bool,
+        budget: &Arc<ReadAheadBudget>,
+    ) -> Arc<RemoteReader> {
+        xet.add_file("hash", content);
+        RemoteReader::new(
+            "hash".into(),
+            content.len() as u64,
+            xet.clone(),
+            Duration::from_secs(5),
+            forward_only,
+            Arc::clone(budget),
+            None,
+        )
+    }
+
     /// A reader of `content` with some fields changed before its first use.
     fn reader_with(xet: &Arc<MockXet>, content: &[u8], configure: impl FnOnce(&mut RemoteReader)) -> Arc<RemoteReader> {
         let mut reader = reader_for(xet, content, false);
@@ -2421,17 +2440,7 @@ mod tests {
         let content = pattern(512 * BLOCK_SIZE as usize);
         xet.add_file("hash", &content);
         let budget = ReadAheadBudget::new(64 * BLOCK_SIZE);
-        let new_reader = || {
-            RemoteReader::new(
-                "hash".into(),
-                content.len() as u64,
-                xet.clone(),
-                Duration::from_secs(5),
-                false,
-                budget.clone(),
-                None,
-            )
-        };
+        let new_reader = || reader_for_with_budget(&xet, &content, false, &budget);
         let streaming = new_reader();
         for block in 0..16 {
             streaming.read(block * BLOCK_SIZE, BLOCK_SIZE as u32).await.unwrap();
@@ -2527,17 +2536,7 @@ mod tests {
         let content = pattern(64 * BLOCK_SIZE as usize);
         xet.add_file("hash", &content);
         let budget = ReadAheadBudget::new(MAX_TOTAL_AHEAD_BYTES);
-        let new_reader = || {
-            RemoteReader::new(
-                "hash".into(),
-                content.len() as u64,
-                xet.clone(),
-                Duration::from_secs(5),
-                false,
-                budget.clone(),
-                None,
-            )
-        };
+        let new_reader = || reader_for_with_budget(&xet, &content, false, &budget);
         let first = new_reader();
         for block in 0..64 {
             first.read(block * BLOCK_SIZE, BLOCK_SIZE as u32).await.unwrap();
@@ -2599,17 +2598,7 @@ mod tests {
         let content = pattern(512 * BLOCK_SIZE as usize);
         xet.add_file("hash", &content);
         let budget = ReadAheadBudget::new(64 * BLOCK_SIZE);
-        let new_reader = || {
-            RemoteReader::new(
-                "hash".into(),
-                content.len() as u64,
-                xet.clone(),
-                Duration::from_secs(5),
-                false,
-                budget.clone(),
-                None,
-            )
-        };
+        let new_reader = || reader_for_with_budget(&xet, &content, false, &budget);
         let (idle, busy) = (new_reader(), new_reader());
 
         for block in 0..16 {

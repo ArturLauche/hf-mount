@@ -790,14 +790,14 @@ pub fn run_simple_write_tests(mp: &str, remote_file: &str) -> TestResult {
         assert_eq!(std::fs::read_to_string(&path)?, "overwritten");
     }
 
-    // 19. Rename non-existent → ENOENT
+    // 20. Rename non-existent → ENOENT
     eprintln!("  [simple-write] rename non-existent → ENOENT");
     {
         let result = std::fs::rename(format!("{}/does_not_exist.txt", mp), format!("{}/ghost.txt", mp));
         assert!(result.is_err(), "renaming non-existent file should fail");
     }
 
-    // 20. Rename file over existing file (replace)
+    // 21. Rename file over existing file (replace)
     eprintln!("  [simple-write] rename file replaces existing");
     {
         let a = format!("{}/replace_src.txt", mp);
@@ -811,7 +811,7 @@ pub fn run_simple_write_tests(mp: &str, remote_file: &str) -> TestResult {
         std::fs::remove_file(&b)?;
     }
 
-    // 21. Rename dir over non-empty dir → ENOTEMPTY
+    // 22. Rename dir over non-empty dir → ENOTEMPTY
     eprintln!("  [simple-write] rename dir over non-empty dir → ENOTEMPTY");
     {
         let d1 = format!("{}/ren_src_dir", mp);
@@ -827,7 +827,7 @@ pub fn run_simple_write_tests(mp: &str, remote_file: &str) -> TestResult {
         std::fs::remove_dir(&d1)?;
     }
 
-    // 22. Rename file across directories
+    // 23. Rename file across directories
     eprintln!("  [simple-write] rename file across directories");
     {
         let src_dir = format!("{}/xdir_src", mp);
@@ -849,11 +849,7 @@ pub fn run_simple_write_tests(mp: &str, remote_file: &str) -> TestResult {
 }
 
 /// Verify Hub state after unmount for default (simple) mode.
-pub async fn verify_simple_hub_state(
-    hub: &hf_mount::hub_api::HubApiClient,
-    remote_file: &str,
-    _remote_content_len: u64,
-) -> Result<(), String> {
+pub async fn verify_simple_hub_state(hub: &hf_mount::hub_api::HubApiClient, remote_file: &str) -> Result<(), String> {
     eprintln!("=== Verifying Hub state (simple mode) ===");
 
     let entries = list_tree_all(hub).await?;

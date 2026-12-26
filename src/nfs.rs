@@ -1161,7 +1161,6 @@ fn find_mount_nfs() -> Option<std::path::PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Check if a path is still an active mount point.
 fn unmount_nfs(mount_point: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -1204,11 +1203,12 @@ fn unmount_nfs(mount_point: &str) {
     }
 }
 
+/// Check if a path is still an active mount point.
 fn is_mounted(path: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/mounts")
-            .map(|s| s.lines().any(|line| line.split_whitespace().nth(1) == Some(path)))
+        std::fs::read("/proc/mounts")
+            .map(|contents| proc_mounts_contains(&contents, path))
             .unwrap_or(false)
     }
     #[cfg(windows)]
@@ -1237,6 +1237,45 @@ fn is_mounted(path: &str) -> bool {
             }
         }
     }
+}
+
+/// Did the raw `/proc/mounts` table list a mount at exactly `path`? Field 2
+/// is the mount point, with whitespace and backslash octal-escaped by the
+/// kernel (`\040`, `\011`, `\012`, `\134`). Parsing stays on bytes: a
+/// non-UTF-8 byte in any line can neither fail the whole read nor hide a
+/// matching entry.
+#[cfg(any(target_os = "linux", test))]
+fn proc_mounts_contains(contents: &[u8], path: &str) -> bool {
+    contents.split(|&b| b == b'\n').any(|line| {
+        let mut fields = line.split(|b| b.is_ascii_whitespace());
+        let _ = fields.next(); // mount device
+        fields
+            .next()
+            .is_some_and(|field| unescape_mount_field(field).as_slice() == path.as_bytes())
+    })
+}
+
+/// Octal-unescape one `/proc/mounts` field: a backslash followed by three
+/// octal digits decodes to that byte; any other backslash stays literal.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_field(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\' && i + 3 < field.len() {
+            let digits = &field[i + 1..i + 4];
+            if digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let value =
+                    u16::from(digits[0] - b'0') * 64 + u16::from(digits[1] - b'0') * 8 + u16::from(digits[2] - b'0');
+                out.push(value as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(field[i]);
+        i += 1;
+    }
+    out
 }
 
 fn vfs_attr_to_nfs(attr: &VirtualFsAttr) -> fattr3 {
@@ -1277,6 +1316,35 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn proc_mounts_matches_octal_escaped_mount_point() {
+        let contents = b"server:/export /mnt\\040point nfs4 rw,relro 0 0\n";
+        assert!(proc_mounts_contains(contents, "/mnt point"));
+        assert!(!proc_mounts_contains(contents, "/mntpoint"));
+    }
+
+    #[test]
+    fn proc_mounts_tolerates_non_utf8_bytes_in_unrelated_lines() {
+        let mut contents = b"server:/export /mnt\\040point nfs4 rw 0 0\n".to_vec();
+        contents.extend_from_slice(b"server:/export /bad\xff\xfepath nfs4 rw 0 0\n");
+        assert!(proc_mounts_contains(&contents, "/mnt point"));
+    }
+
+    #[test]
+    fn proc_mounts_absent_path_returns_false() {
+        let contents = b"server:/export /mnt nfs4 rw 0 0\n";
+        assert!(!proc_mounts_contains(contents, "/mnt point"));
+        assert!(!proc_mounts_contains(contents, "/other"));
+        assert!(!proc_mounts_contains(b"", "/mnt"));
+    }
+
+    #[test]
+    fn proc_mounts_backslash_escape_round_trips() {
+        let contents = b"server:/export /mnt\\134point nfs4 rw 0 0\n";
+        assert!(proc_mounts_contains(contents, "/mnt\\point"));
+        assert!(!proc_mounts_contains(contents, "/mntpoint"));
+    }
+
+    #[test]
     fn read_reply_reuses_owned_payload_but_not_oversized_storage() {
         let owned = bytes::Bytes::from(vec![7; 1 << 20]);
         let ptr = owned.as_ptr();
@@ -1293,12 +1361,6 @@ mod tests {
         assert!(tail.capacity() < 1 << 20);
     }
 
-    /// Regression: a WRITE that arrives after a prior READ has populated the
-    /// pool with a Lazy/read-only handle must NOT surface as `NFS3ERR_STALE`.
-    /// Pre-fix, `nfs.rs::write()` peeked the read-only handle, called
-    /// `virtual_fs.write()` which returned EBADF, and `errno_to_nfs` mapped
-    /// that to STALE — at which point macOS NFS silently discards the write.
-    ///
     /// A handle from an earlier server (other inode numbers, other
     /// generation) still names the same file, through the path it carries.
     #[test]
@@ -1336,6 +1398,12 @@ mod tests {
         });
     }
 
+    /// Regression: a WRITE that arrives after a prior READ has populated the
+    /// pool with a Lazy/read-only handle must NOT surface as `NFS3ERR_STALE`.
+    /// Pre-fix, `nfs.rs::write()` peeked the read-only handle, called
+    /// `virtual_fs.write()` which returned EBADF, and `errno_to_nfs` mapped
+    /// that to STALE — at which point macOS NFS silently discards the write.
+    ///
     /// The fix: on EBADF, evict the read-only handle and re-open writable,
     /// then retry. This test exercises that exact sequence.
     #[test]

@@ -195,6 +195,7 @@ pub fn run_foreground(
     credential: Option<Credential>,
     mut report: impl FnMut(ForegroundEvent<'_>),
 ) -> i32 {
+    init_stderr_logging();
     crate::setup::apply_xet_env_defaults();
     let identity = match Identity::current() {
         Ok(id) => id,
@@ -203,7 +204,10 @@ pub fn run_foreground(
             return 1;
         }
     };
-    let settings = config::load_settings().unwrap_or_default();
+    let settings = config::load_settings().unwrap_or_else(|e| {
+        warn!("settings unreadable, using defaults: {e}");
+        config::Settings::default()
+    });
     let runtime = crate::setup::build_runtime();
     let registry = Registry::new(
         mounter::mounter(runtime.handle().clone(), settings),

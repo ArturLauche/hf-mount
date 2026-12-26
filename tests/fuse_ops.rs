@@ -21,8 +21,7 @@ async fn test_fuse_simple_writes() {
         r
     }));
 
-    let hub_check =
-        common::fs_tests::verify_simple_hub_state(&guard.hub, &remote_file, test_content.len() as u64).await;
+    let hub_check = common::fs_tests::verify_simple_hub_state(&guard.hub, &remote_file).await;
 
     std::fs::remove_dir_all(&mount_point).ok();
     std::fs::remove_dir_all(&cache_dir).ok();

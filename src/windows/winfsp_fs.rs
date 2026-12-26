@@ -444,7 +444,7 @@ unsafe extern "system" fn get_volume_info(fs: *mut FspFileSystem, vi: *mut Volum
         // SAFETY: WinFsp passes a valid out pointer.
         let vi = unsafe { &mut *vi };
         (vi.total_size, vi.free_size) = a.quota.volume_bytes();
-        let n = a.label.len().min(32);
+        let n = a.label.len();
         vi.volume_label[..n].copy_from_slice(&a.label[..n]);
         vi.volume_label_length = (n * 2) as u16;
         Ok(())
@@ -576,7 +576,9 @@ unsafe extern "system" fn overwrite(
         let previous = lock(&h.write_fh).replace(fh);
         match previous {
             Some(old) => {
-                let _ = a.rt.block_on(a.vfs.release(old));
+                if let Err(e) = a.rt.block_on(a.vfs.release(old)) {
+                    warn!("release of {:?} failed: errno {e}", lock(&h.path));
+                }
             }
             None => {
                 a.stats.open_write_handles.fetch_add(1, Ordering::Relaxed);
@@ -1131,7 +1133,7 @@ impl WinFspMount {
         let api = super::winfsp::api().map_err(MountError::Driver)?;
         let mount_point = normalize_drive_letter(&config.mount_point)
             .ok_or_else(|| MountError::InvalidMountPoint(config.mount_point.clone()))?;
-        let letter = mount_point.chars().next().unwrap_or('?');
+        let letter = mount_point.chars().next().expect("normalized mount point is non-empty");
         if !super::drives::is_letter_free(letter) {
             return Err(MountError::TargetInUse(mount_point));
         }

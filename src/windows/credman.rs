@@ -22,7 +22,7 @@ pub fn target_name(endpoint: &str) -> String {
         .trim_start_matches("http://")
         .split(['/', '?'])
         .next()
-        .unwrap_or("huggingface.co");
+        .unwrap_or("");
     format!("hf-mount:{}", if host.is_empty() { "huggingface.co" } else { host })
 }
 
@@ -68,8 +68,24 @@ pub fn read(endpoint: &str) -> io::Result<Option<(Secret, Option<String>)>> {
     // SAFETY: CredReadW succeeded; fields are valid until CredFree.
     let result = unsafe {
         let c = &*cred;
-        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-        let token = String::from_utf8(blob.to_vec()).ok().and_then(Secret::new);
+        let token = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            // Slicing a null pointer is UB even at len 0; an empty blob holds no token.
+            tracing::warn!(
+                "credman: {} has an empty credential blob; treating as signed out",
+                target_name(endpoint)
+            );
+            None
+        } else {
+            let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+            let token = String::from_utf8(blob.to_vec()).ok().and_then(Secret::new);
+            if token.is_none() {
+                tracing::warn!(
+                    "credman: {} has an unusable credential blob (invalid UTF-8 or empty token); treating as signed out",
+                    target_name(endpoint)
+                );
+            }
+            token
+        };
         let account = from_wide_ptr(c.UserName, 512).filter(|a| a != "Hugging Face token");
         token.map(|t| (t, account))
     };
