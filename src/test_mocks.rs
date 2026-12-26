@@ -103,6 +103,13 @@ pub struct MockHub {
     download_fail: AtomicBool,
     source: SourceKind,
     list_tree_calls: AtomicU32,
+    /// Current number of in-flight list_tree requests (test-only gauge).
+    list_tree_in_flight: AtomicU32,
+    /// High-water mark of concurrent in-flight list_tree requests.
+    list_tree_max_in_flight: AtomicU32,
+    /// Per-request delay injected into list_tree (test-only, for wall-time
+    /// measurement). Zero disables.
+    list_tree_delay: Mutex<Duration>,
     head_file_calls: AtomicU32,
     probe_revision_calls: AtomicU32,
     /// `Ok(rev)` returns the token; `Err((status, msg))` rebuilds an
@@ -147,6 +154,9 @@ impl MockHub {
             download_fail: AtomicBool::new(false),
             source,
             list_tree_calls: AtomicU32::new(0),
+            list_tree_in_flight: AtomicU32::new(0),
+            list_tree_max_in_flight: AtomicU32::new(0),
+            list_tree_delay: Mutex::new(Duration::ZERO),
             head_file_calls: AtomicU32::new(0),
             probe_revision_calls: AtomicU32::new(0),
             revision: Mutex::new(Ok("rev-0".to_string())),
@@ -245,6 +255,16 @@ impl MockHub {
 
     pub fn list_tree_call_count(&self) -> u32 {
         self.list_tree_calls.load(Ordering::SeqCst)
+    }
+
+    /// High-water mark of concurrent in-flight list_tree requests.
+    pub fn list_tree_max_in_flight(&self) -> u32 {
+        self.list_tree_max_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Inject a per-request delay into list_tree (for wall-time tests).
+    pub fn set_list_tree_delay(&self, delay: Duration) {
+        *self.list_tree_delay.lock().unwrap() = delay;
     }
 
     pub fn head_file_call_count(&self) -> u32 {
@@ -393,8 +413,17 @@ impl HubOps for MockHub {
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
         self.inflight_list
             .run(prefix, async {
+                // Test-only in-flight gauge: count actual Hub requests, not
+                // coalesced waiters, so the high-water mark tracks real load.
+                let in_flight = self.list_tree_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.list_tree_max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+                let delay = *self.list_tree_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let result = self.tree_response(prefix);
                 self.tree_pause.wait().await;
+                self.list_tree_in_flight.fetch_sub(1, Ordering::SeqCst);
                 result
             })
             .await
@@ -964,6 +993,7 @@ pub struct TestOpts {
     pub read_only: bool,
     pub advanced_writes: bool,
     pub overlay: bool,
+    pub poll_listing_concurrency: usize,
     pub serve_lookup_from_cache: bool,
     pub metadata_ttl: Duration,
     pub negative_ttl: Duration,
@@ -981,6 +1011,7 @@ impl Default for TestOpts {
             read_only: false,
             advanced_writes: false,
             overlay: false,
+            poll_listing_concurrency: 4,
             serve_lookup_from_cache: false,
             metadata_ttl: Duration::from_secs(1),
             negative_ttl: Duration::from_secs(1),
@@ -1084,7 +1115,7 @@ pub fn make_test_vfs(
             dir_mode: opts.dir_mode,
             file_mode: opts.file_mode,
             poll_interval_secs: 0,
-            poll_listing_concurrency: 4,
+            poll_listing_concurrency: opts.poll_listing_concurrency,
             live_follow: false,
             metadata_ttl: opts.metadata_ttl,
             negative_ttl: opts.negative_ttl,

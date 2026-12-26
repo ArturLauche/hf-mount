@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tracing::{debug, error, info, warn};
 use xet_data::processing::XetFileInfo;
 
@@ -196,6 +198,9 @@ pub struct VirtualFs {
     overlay_mount: Option<MountedOverlay>,
     read_only: bool,
     advanced_writes: bool,
+    /// Max concurrent tree-listing requests, shared by the poll loop and the
+    /// directory-rename subtree preload (see `VfsConfig::poll_listing_concurrency`).
+    listing_concurrency: usize,
     inode_table: Arc<RwLock<InodeTable>>,
     /// Maps file_handle → OpenFile (local fd or lazy remote reference).
     open_files: Arc<RwLock<HashMap<u64, OpenFile>>>,
@@ -364,6 +369,7 @@ impl VirtualFs {
             read_only: config.read_only,
             // Overlay implies advanced_writes (random writes via local backing file).
             advanced_writes: config.advanced_writes || overlay,
+            listing_concurrency: config.poll_listing_concurrency.max(1),
             inode_table: inodes,
             open_files,
             next_file_handle: AtomicU64::new(1),
@@ -985,25 +991,74 @@ impl VirtualFs {
         Ok(true)
     }
 
-    /// Recursively load all descendants of a directory so in-memory state
-    /// is complete. Used before directory rename to build accurate remote ops.
+    /// Load all descendants of a directory so in-memory state is complete.
+    /// Used before directory rename to build accurate remote ops.
+    ///
+    /// Uses a work-queue crawler: discovered child directories feed a shared
+    /// queue and are loaded with up to `listing_concurrency` requests in
+    /// flight, replacing the previous depth-first serial recursion. The total
+    /// list_tree call count is unchanged; only wall time improves, bounded by
+    /// tree width (not depth) at any level of the tree.
+    ///
+    /// Abort-before-mutation is preserved: any listing error aborts the crawl
+    /// before rename_validate runs and before any remote mutation. When
+    /// several in-flight listings fail concurrently, which errno surfaces is
+    /// nondeterministic (POSIX does not specify); this is a conscious choice.
+    ///
+    /// Skip propagation: a listing skipped by an in_namespace_write mark (a
+    /// concurrent rename holds the path) withholds the freshness stamp in
+    /// finish_remote_listing. The serial code silently validated incomplete
+    /// state; here the skip is detected and EAGAIN is returned before
+    /// validate, so the caller can retry once the concurrent rename settles.
     async fn ensure_subtree_loaded(&self, ino: u64) -> VirtualFsResult<()> {
-        self.ensure_children_loaded(ino).await?;
-        // Collect child directories under read lock, then load each recursively
-        let child_dirs: Vec<u64> = {
-            let inodes = self.inode_table.read().expect("inodes poisoned");
-            match inodes.get(ino) {
-                Some(entry) => entry
-                    .children
-                    .iter()
-                    .filter(|c| inodes.get(c.ino).is_some_and(|e| e.kind == InodeKind::Directory))
-                    .map(|c| c.ino)
-                    .collect(),
-                None => return Ok(()),
+        let concurrency = self.listing_concurrency.max(1);
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(ino);
+        let mut in_flight: FuturesUnordered<futures::future::BoxFuture<'_, (u64, VirtualFsResult<()>)>> =
+            FuturesUnordered::new();
+
+        loop {
+            // Fill in-flight slots from the work queue.
+            while in_flight.len() < concurrency && !queue.is_empty() {
+                let dir_ino = queue.pop_front().expect("queue not empty");
+                in_flight.push(Box::pin(async move {
+                    let result = self.ensure_children_loaded(dir_ino).await.map(|_| ());
+                    (dir_ino, result)
+                }));
             }
-        };
-        for child_dir in child_dirs {
-            Box::pin(self.ensure_subtree_loaded(child_dir)).await?;
+            if in_flight.is_empty() {
+                break;
+            }
+            let (dir_ino, result) = in_flight.next().await.expect("in_flight not empty");
+            // Abort-before-mutation: propagate the first error immediately.
+            // Remaining in-flight listings are cancelled on drop; any inode
+            // updates they already applied are atomic under the table lock.
+            result?;
+
+            // Skip detection: a listing skipped by an in_namespace_write mark
+            // withholds the freshness stamp. Fail before validate instead of
+            // silently building remote ops from incomplete state.
+            {
+                let inodes = self.inode_table.read().expect("inodes poisoned");
+                if !inodes.get(dir_ino).is_some_and(|e| e.children_loaded()) {
+                    return Err(libc::EAGAIN);
+                }
+            }
+
+            // Discover child directories and feed them into the work queue.
+            let child_dirs: Vec<u64> = {
+                let inodes = self.inode_table.read().expect("inodes poisoned");
+                match inodes.get(dir_ino) {
+                    Some(entry) => entry
+                        .children
+                        .iter()
+                        .filter(|c| inodes.get(c.ino).is_some_and(|e| e.kind == InodeKind::Directory))
+                        .map(|c| c.ino)
+                        .collect(),
+                    None => Vec::new(),
+                }
+            };
+            queue.extend(child_dirs);
         }
         Ok(())
     }

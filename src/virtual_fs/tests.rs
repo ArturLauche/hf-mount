@@ -9157,3 +9157,260 @@ fn saturated_file_cache_keeps_range_reads_and_warms_on_reopen() {
         fs.release(fh).await.unwrap();
     });
 }
+
+// ── Rename subtree preload parallelism tests ──────────────────────────
+
+/// Build a wide cold tree: `src/` with `n_dirs` child directories, each
+/// holding `files_per_dir` files. Only the root is preloaded; everything
+/// under `src/` is cold. Returns the MockHub for assertions.
+fn build_wide_cold_tree(hub: &MockHub, n_dirs: usize, files_per_dir: usize) {
+    hub.add_dir("src");
+    for d in 0..n_dirs {
+        let dir = format!("src/dir_{d:02}");
+        hub.add_dir(&dir);
+        for f in 0..files_per_dir {
+            hub.add_file(
+                &format!("{dir}/file_{f:02}.txt"),
+                10,
+                Some(&format!("hash_{d}_{f}")),
+                None,
+            );
+        }
+    }
+}
+
+/// Extract a normalized, order-independent representation of batch ops for
+/// op-equivalence comparison: sorted (is_add, path, xet_hash) tuples.
+/// mtime is excluded (wall-clock dependent).
+fn normalized_ops(logs: &[Vec<BatchOp>]) -> Vec<(bool, String, String)> {
+    let mut ops: Vec<(bool, String, String)> = Vec::new();
+    for batch in logs {
+        for op in batch {
+            match op {
+                BatchOp::AddFile { path, xet_hash, .. } => ops.push((true, path.clone(), xet_hash.clone())),
+                BatchOp::DeleteFile { path } => ops.push((false, path.clone(), String::new())),
+            }
+        }
+    }
+    ops.sort();
+    ops
+}
+
+/// Deep-cold-tree rename: the work-queue crawler must issue the same total
+/// list_tree calls as the serial baseline (one per cold directory), achieve
+/// max in-flight > 1 (proving parallelism within the listing-concurrency
+/// knob), and produce batch ops equivalent to the serial baseline.
+///
+/// Run on the base commit (serial): max in-flight == 1.
+/// Run on this branch (parallel): max in-flight == min(concurrency, width).
+#[test]
+fn rename_dir_cold_wide_tree_preload_parallel() {
+    const N_DIRS: usize = 8;
+    const FILES_PER_DIR: usize = 2;
+    let hub = MockHub::new();
+    build_wide_cold_tree(&hub, N_DIRS, FILES_PER_DIR);
+    // Tiny delay so concurrent in-flight listings are observable in the
+    // gauge (a real HTTP request always yields; the mock otherwise completes
+    // synchronously). Does not affect the op-equivalence assertions.
+    hub.set_list_tree_delay(Duration::from_millis(1));
+    let xet = MockXet::new();
+    let rt = new_runtime();
+    let vfs = make_test_vfs(
+        hub.clone(),
+        xet.clone(),
+        TestOpts {
+            poll_listing_concurrency: 4,
+            ..Default::default()
+        },
+        &rt,
+    );
+
+    rt.block_on(async {
+        // Root is preloaded by VirtualFs::new. src and below are cold.
+        let calls_before = hub.list_tree_call_count();
+        vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await.unwrap();
+        let calls_after = hub.list_tree_call_count();
+        let preload_calls = calls_after - calls_before;
+
+        // One list_tree per cold directory: src + N_DIRS children.
+        // (Root was already preloaded; dst does not exist.)
+        assert_eq!(
+            preload_calls,
+            (1 + N_DIRS) as u32,
+            "total list_tree calls must match serial baseline"
+        );
+
+        let max_in_flight = hub.list_tree_max_in_flight();
+        eprintln!("PRELOAD_STATS calls={} max_in_flight={}", preload_calls, max_in_flight);
+        // On the serial baseline this is 1; on the parallel crawler it must
+        // reach min(concurrency, frontier width) = min(4, 8) = 4.
+        assert!(
+            max_in_flight > 1,
+            "expected parallel listings, got max_in_flight={max_in_flight}"
+        );
+        assert!(
+            max_in_flight <= 4,
+            "in-flight must not exceed the listing-concurrency knob"
+        );
+
+        // Op-equivalence: same set of adds+deletes as the serial baseline.
+        let logs = hub.take_batch_log();
+        assert_eq!(logs.len(), 1, "expected exactly one batch");
+        let ops = &logs[0];
+        // 8 dirs x 2 files = 16 files, each with one add + one delete.
+        assert_eq!(ops.len(), N_DIRS * FILES_PER_DIR * 2);
+
+        // All adds must precede all deletes (Hub batch API requirement).
+        let first_delete = ops
+            .iter()
+            .position(|op| matches!(op, BatchOp::DeleteFile { .. }))
+            .unwrap();
+        assert!(
+            ops[..first_delete]
+                .iter()
+                .all(|op| matches!(op, BatchOp::AddFile { .. })),
+            "adds must precede deletes"
+        );
+        assert!(
+            ops[first_delete..]
+                .iter()
+                .all(|op| matches!(op, BatchOp::DeleteFile { .. })),
+            "deletes must follow adds"
+        );
+
+        // Every add has a matching delete for the old path.
+        let normalized = normalized_ops(&logs);
+        let adds: Vec<_> = normalized.iter().filter(|(is_add, _, _)| *is_add).collect();
+        let deletes: Vec<_> = normalized.iter().filter(|(is_add, _, _)| !*is_add).collect();
+        assert_eq!(adds.len(), N_DIRS * FILES_PER_DIR);
+        assert_eq!(deletes.len(), N_DIRS * FILES_PER_DIR);
+        for (is_add, path, hash) in &normalized {
+            if *is_add {
+                assert!(path.starts_with("dst/"), "add path must be under dst/");
+                assert!(!hash.is_empty(), "add must carry the xet hash");
+            } else {
+                assert!(path.starts_with("src/"), "delete path must be under src/");
+            }
+        }
+
+        // Print normalized ops for cross-run (base vs branch) comparison.
+        for (is_add, path, hash) in &normalized {
+            eprintln!("OP {} {} {}", if *is_add { "ADD" } else { "DEL" }, path, hash);
+        }
+    });
+}
+
+/// Wall-time variant: inject a per-request delay into list_tree and measure
+/// the rename preload wall time. Serial baseline ≈ (D+1) × delay; the
+/// crawler should approach ceil((D+1)/concurrency) × delay for a wide tree.
+/// Prints measured numbers; assertions use generous bounds to avoid flakiness.
+#[test]
+fn rename_dir_preload_wall_time() {
+    const N_DIRS: usize = 8;
+    const FILES_PER_DIR: usize = 1;
+    const DELAY_MS: u64 = 50;
+    let hub = MockHub::new();
+    build_wide_cold_tree(&hub, N_DIRS, FILES_PER_DIR);
+    hub.set_list_tree_delay(Duration::from_millis(DELAY_MS));
+    let xet = MockXet::new();
+    let rt = new_runtime();
+    let vfs = make_test_vfs(
+        hub.clone(),
+        xet.clone(),
+        TestOpts {
+            poll_listing_concurrency: 4,
+            ..Default::default()
+        },
+        &rt,
+    );
+
+    rt.block_on(async {
+        let start = Instant::now();
+        vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await.unwrap();
+        let elapsed = start.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        eprintln!(
+            "WALL_TIME elapsed_ms={} delay_ms={} dirs={} (serial_expected≈{}ms)",
+            elapsed_ms,
+            DELAY_MS,
+            N_DIRS + 1,
+            (N_DIRS + 1) as u64 * DELAY_MS
+        );
+        // Serial would be (N_DIRS+1) * DELAY_MS = 450ms.
+        // Parallel with concurrency=4 should be well under that.
+        // Upper bound: even fully serial within the crawler must finish;
+        // lower bound: at least one delay must elapse.
+        assert!(elapsed_ms >= DELAY_MS, "at least one request delay");
+        // Generous upper bound: 3x the ideal parallel time to absorb
+        // scheduling jitter on shared CI machines.
+        let ideal_parallel = (1 + N_DIRS.div_ceil(4)) as u64 * DELAY_MS;
+        assert!(
+            elapsed_ms <= ideal_parallel * 3,
+            "wall time {elapsed_ms}ms exceeds 3x ideal parallel {ideal_parallel}ms"
+        );
+    });
+}
+
+/// Skip propagation: an in_namespace_write mark during preload must surface
+/// as EAGAIN (not silently validate incomplete state). The serial base
+/// silently proceeded; this test fails on the base commit.
+#[test]
+fn rename_dir_preload_skip_returns_eagain() {
+    let hub = MockHub::new();
+    build_wide_cold_tree(&hub, 4, 1);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    // Simulate a concurrent rename holding a namespace write on src/dir_00.
+    // Any listing that includes paths under src/dir_00 will be skipped.
+    {
+        let mut inodes = vfs.inode_table.write().unwrap();
+        inodes.add_namespace_write(Some("src/dir_00".into()), "elsewhere/dir_00".into());
+    }
+
+    rt.block_on(async {
+        let result = vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await;
+        assert_eq!(
+            result.unwrap_err(),
+            libc::EAGAIN,
+            "skip during preload must surface EAGAIN before validate"
+        );
+        // Abort-before-mutation: no batch ops may have been sent.
+        assert!(
+            hub.take_batch_log().is_empty(),
+            "no remote mutation may happen when preload aborts"
+        );
+    });
+
+    // Clean up the mark so other tests are unaffected.
+    {
+        let mut inodes = vfs.inode_table.write().unwrap();
+        inodes.end_namespace_write(Some("src/dir_00"), "elsewhere/dir_00");
+    }
+}
+
+/// 429 during preload: abort-before-mutation must be preserved — the rename
+/// fails and no batch ops are sent to the Hub.
+#[test]
+fn rename_dir_preload_429_aborts_before_mutation() {
+    let hub = MockHub::new();
+    build_wide_cold_tree(&hub, 4, 1);
+    let xet = MockXet::new();
+    let (rt, vfs) = vfs_simple(&hub, &xet);
+
+    rt.block_on(async {
+        // Fail the next list_tree (which will be the src listing during
+        // preload, since root is already loaded) with 429 → EAGAIN.
+        hub.fail_next_list_tree_with_status(429);
+        let result = vfs.rename(ROOT_INODE, "src", ROOT_INODE, "dst", false).await;
+        assert_eq!(
+            result.unwrap_err(),
+            libc::EAGAIN,
+            "429 during preload must surface EAGAIN"
+        );
+        assert!(
+            hub.take_batch_log().is_empty(),
+            "abort-before-mutation: no batch ops may be sent"
+        );
+    });
+}
