@@ -209,17 +209,18 @@ impl super::VirtualFs {
         loop {
             tokio::time::sleep(backoff.delay()).await;
 
-            let listing_generation = if is_repo {
+            let listing_generation = {
                 let table = inodes.read().expect("inodes poisoned");
                 if !table.has_loaded_directory() {
-                    // A pending load can still install a listing from a moving ref.
+                    // Nothing loaded → nothing to reconcile; skip the probe.
+                    // A pending load can still install a listing from a moving
+                    // ref, and a bucket dir loaded after an idle stretch needs
+                    // one fresh fan-out (last_revision was reset while idle).
                     last_revision = None;
                     backoff.reset();
                     continue;
                 }
-                Some(table.listing_generation)
-            } else {
-                None
+                is_repo.then(|| table.listing_generation)
             };
             let probe = if is_repo {
                 hub_client.probe_repo_commit().await

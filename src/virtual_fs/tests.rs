@@ -3541,6 +3541,9 @@ fn follow_unsupported_falls_back_to_polling() {
 
         // The poll loop takes over: probes fire per round (beyond the
         // startup probe), no fan-out while the revision holds still.
+        // This keeps passing after the zero-loaded probe skip because
+        // `vfs_simple` → `VirtualFs::new` preloads root (mod.rs:405-410),
+        // so `has_loaded_directory()` is true and the gate never fires.
         assert!(
             wait_until(|| hub.probe_revision_call_count() >= 5).await,
             "poll loop must keep probing"

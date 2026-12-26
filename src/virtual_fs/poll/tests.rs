@@ -516,3 +516,158 @@ async fn legacy_repo_skips_unchanged_trees_and_detects_commits_with_identical_ti
             .all(|r| r.to_ascii_lowercase().contains("authorization: bearer test\r\n"))
     );
 }
+
+/// A bucket mount with zero loaded directories has nothing to reconcile, so
+/// the poll loop must skip the probe entirely — not fire one per round. The
+/// repo branch has always gated on `has_loaded_directory()`; this test pins
+/// the same gate for buckets. Only the startup priming probe (poll.rs:173)
+/// is allowed through.
+#[tokio::test(start_paused = true)]
+async fn bucket_zero_loaded_dirs_skip_the_probe() {
+    use crate::test_mocks::MockHub;
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let hub = MockHub::new(); // bucket mode
+    let table = InodeTable::new(false); // root.children_loaded_at = None → zero loaded dirs
+    let inodes = Arc::new(RwLock::new(table));
+    let poll = tokio::spawn(VirtualFs::poll_remote_changes(
+        hub.clone(),
+        inodes.clone(),
+        Default::default(),
+        Default::default(),
+        Some(Duration::from_secs(1)),
+        1,
+        false,
+    ));
+    tokio::task::yield_now().await;
+    let startup_probes = hub.probe_revision_call_count();
+    assert_eq!(startup_probes, 1, "one startup priming probe before the loop");
+
+    // Five idle rounds in the zero-loaded state: zero probes, zero listings.
+    for _ in 0..5 {
+        advance(1).await;
+    }
+    assert_eq!(
+        hub.probe_revision_call_count(),
+        startup_probes,
+        "zero-loaded bucket rounds must not probe the Hub"
+    );
+    assert_eq!(hub.list_tree_call_count(), 0, "nothing loaded → nothing listed");
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+}
+
+/// Idle→active transition for a bucket: while zero-loaded the loop skips
+/// probing and resets `last_revision` to `None`. The first round after a
+/// directory loads must therefore fan out exactly once (1 probe + 1
+/// list_tree), then checkpoint — subsequent idle rounds at an unchanged
+/// `updatedAt` cost 1 probe and 0 listings, matching today's realistic-mount
+/// behavior. This is the same tradeoff the repo gate already accepts.
+#[tokio::test(start_paused = true)]
+async fn bucket_idle_to_active_transition_relists_once() {
+    use crate::test_mocks::MockHub;
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    // Empty remote tree: a non-empty listing would trigger apply_poll_diff
+    // phase-3 invalidation of root (new remote entries not in the inode
+    // table), dropping back to the zero-loaded state mid-test.
+    let hub = MockHub::new(); // bucket mode
+    let table = InodeTable::new(false); // zero loaded dirs
+    let inodes = Arc::new(RwLock::new(table));
+    let poll = tokio::spawn(VirtualFs::poll_remote_changes(
+        hub.clone(),
+        inodes.clone(),
+        Default::default(),
+        Default::default(),
+        Some(Duration::from_secs(1)),
+        1,
+        false,
+    ));
+    tokio::task::yield_now().await;
+    let startup_probes = hub.probe_revision_call_count();
+    assert_eq!(startup_probes, 1, "one startup priming probe before the loop");
+
+    // Idle rounds in the zero-loaded state: no probes.
+    advance(1).await;
+    advance(1).await;
+    assert_eq!(hub.probe_revision_call_count(), startup_probes);
+
+    // A directory loads → the next round fans out exactly once.
+    inodes.write().unwrap().get_mut(ROOT_INODE).unwrap().children_loaded_at = Some(Instant::now());
+    advance(1).await;
+    assert_eq!(
+        hub.probe_revision_call_count(),
+        startup_probes + 1,
+        "first active round probes once"
+    );
+    assert_eq!(
+        hub.list_tree_call_count(),
+        1,
+        "first active round fans out once (last_revision was reset while idle)"
+    );
+
+    // Subsequent idle rounds at unchanged updatedAt: 1 probe, 0 listings.
+    advance(1).await;
+    assert_eq!(hub.probe_revision_call_count(), startup_probes + 2);
+    assert_eq!(hub.list_tree_call_count(), 1, "checkpointed revision skips listings");
+    advance(1).await;
+    assert_eq!(hub.probe_revision_call_count(), startup_probes + 3);
+    assert_eq!(hub.list_tree_call_count(), 1);
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+}
+
+/// Realistic-mount pin: `VirtualFs::new` preloads root unconditionally
+/// (mod.rs:405-410), so `has_loaded_directory()` is true from the start and
+/// probes continue every round exactly as before the gate was hoisted. This
+/// test fails if the zero-loaded skip ever leaks into the preloaded path.
+#[tokio::test(start_paused = true)]
+async fn bucket_preloaded_root_probes_every_round() {
+    use crate::test_mocks::MockHub;
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let hub = MockHub::new(); // bucket mode
+    hub.add_file("file.txt", 10, Some("h1"), None);
+    let mut table = InodeTable::new(false);
+    // Root preloaded from the start, as VirtualFs::new does for every mount.
+    table.get_mut(ROOT_INODE).unwrap().children_loaded_at = Some(Instant::now());
+    let inodes = Arc::new(RwLock::new(table));
+    let poll = tokio::spawn(VirtualFs::poll_remote_changes(
+        hub.clone(),
+        inodes.clone(),
+        Default::default(),
+        Default::default(),
+        Some(Duration::from_secs(1)),
+        1,
+        false,
+    ));
+    tokio::task::yield_now().await;
+    let startup_probes = hub.probe_revision_call_count();
+    assert_eq!(startup_probes, 1);
+
+    // Every round probes, exactly as before the fix. The revision is
+    // unchanged so no round fans out.
+    for round in 1..=5 {
+        advance(1).await;
+        assert_eq!(
+            hub.probe_revision_call_count(),
+            startup_probes + round,
+            "preloaded mount must keep probing every round (round {round})"
+        );
+    }
+    assert_eq!(hub.list_tree_call_count(), 0, "unchanged revision → no fan-out");
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+}
