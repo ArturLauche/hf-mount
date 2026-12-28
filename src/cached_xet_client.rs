@@ -348,18 +348,17 @@ impl CachedXetClient {
                         }
 
                         if cache.len() >= MAX_CACHE_ENTRIES {
-                            // First pass: evict range entries (less valuable than full plans).
-                            cache.retain(|(_hash, range), _| range.is_none());
-                            if cache.len() >= MAX_CACHE_ENTRIES {
-                                // Still full (all full plans). Evict the LRU victim — keeps
-                                // hot plans warm even if they were inserted long ago.
-                                let victim = cache
-                                    .iter()
-                                    .min_by_key(|(_, entry)| entry.last_accessed)
-                                    .map(|(k, _)| *k);
-                                if let Some(victim) = victim {
-                                    cache.remove(&victim);
-                                }
+                            // Evict a single victim to make room. Range-scoped entries are
+                            // preferred victims (they are derivable from a full plan); among
+                            // them — and in the all-full-plan case overall — the
+                            // least-recently-accessed entry goes, keeping hot entries warm
+                            // even if they were inserted long ago.
+                            let victim = cache
+                                .iter()
+                                .min_by_key(|((_, range), entry)| (range.is_none(), entry.last_accessed))
+                                .map(|(k, _)| *k);
+                            if let Some(victim) = victim {
+                                cache.remove(&victim);
                             }
                         }
                         cache.insert(key, entry);
@@ -933,6 +932,86 @@ mod tests {
         // Full plan should survive eviction — still cached.
         client.get_reconstruction(&key, None).await.unwrap();
         assert_eq!(inner_impl.call_count((key, None)), 1); // still cached
+
+        // Eviction removes a single victim per overflow insert, not the whole
+        // cache: range entries other than the victim survive.
+        let survivor = (hash_for(1001), Some(FileRange::new(100, 150)));
+        client.get_reconstruction(&survivor.0, survivor.1).await.unwrap();
+        assert_eq!(
+            inner_impl.call_count(survivor),
+            1,
+            "individual range entries must survive an overflow insert"
+        );
+
+        // Range entries are preferred victims over full plans: the oldest
+        // range entry (inserted first) was evicted, the full plan was not.
+        let victim = (hash_for(1000), Some(FileRange::new(0, 50)));
+        client.get_reconstruction(&victim.0, victim.1).await.unwrap();
+        assert_eq!(
+            inner_impl.call_count(victim),
+            2,
+            "the LRU range entry must be the eviction victim"
+        );
+    }
+
+    /// Before/after measurement for single-victim eviction (counts in the PR
+    /// description). Fill the cache with range entries, touch one entry (A),
+    /// overflow once, then re-query 100 earlier entries plus A. Prints the
+    /// CAS-call delta of each phase; asserts the post-fix semantics.
+    #[tokio::test]
+    async fn overflow_evicts_one_entry_not_the_whole_cache() {
+        let inner_impl = Arc::new(MockClient::new(MockMode::ReturnSome));
+        let inner: Arc<dyn Client> = inner_impl.clone();
+        let client = CachedXetClient::new(inner);
+
+        // Fill the cache with MAX_CACHE_ENTRIES distinct range entries.
+        for i in 0..MAX_CACHE_ENTRIES {
+            let r = Some(FileRange::new(i as u64 * 100, i as u64 * 100 + 50));
+            client.get_reconstruction(&hash_for(i), r).await.unwrap();
+        }
+        let filled = inner_impl.total_calls();
+        assert_eq!(filled, MAX_CACHE_ENTRIES);
+
+        // Touch entry A to refresh its last_accessed — a hit, no CAS call.
+        let a = (hash_for(2000), Some(FileRange::new(2000 * 100, 2000 * 100 + 50)));
+        client.get_reconstruction(&a.0, a.1).await.unwrap();
+        assert_eq!(inner_impl.total_calls(), filled, "touching A must be a cache hit");
+
+        // One overflow insert evicts exactly one victim.
+        let overflow = (hash_for(MAX_CACHE_ENTRIES), Some(FileRange::new(0, 50)));
+        client.get_reconstruction(&overflow.0, overflow.1).await.unwrap();
+        let after_overflow = inner_impl.total_calls();
+        assert_eq!(after_overflow, filled + 1, "the overflow entry costs one CAS call");
+
+        // Re-query 100 earlier entries: the 99 survivors first, then the LRU
+        // victim (entry 0, the oldest) last, so re-fetching the victim cannot
+        // cascade evictions into the entries already measured.
+        for i in (1..100usize).chain(std::iter::once(0)) {
+            let r = Some(FileRange::new(i as u64 * 100, i as u64 * 100 + 50));
+            client.get_reconstruction(&hash_for(i), r).await.unwrap();
+        }
+        let after_requery = inner_impl.total_calls();
+
+        // Entry A must still be cached.
+        client.get_reconstruction(&a.0, a.1).await.unwrap();
+        let after_a = inner_impl.total_calls();
+
+        eprintln!(
+            "recon plan-cache eviction: fill={filled} overflow=+{} requery_100=+{} requery_a=+{}",
+            after_overflow - filled,
+            after_requery - after_overflow,
+            after_a - after_requery,
+        );
+
+        // Post-fix semantics: only the single LRU victim was evicted, so
+        // re-querying 100 entries costs exactly one CAS call (the victim),
+        // and the recently-touched entry A is still cached.
+        assert_eq!(
+            after_requery - after_overflow,
+            1,
+            "only the LRU victim should be re-fetched"
+        );
+        assert_eq!(after_a - after_requery, 0, "entry A must survive the overflow eviction");
     }
 
     #[tokio::test]
