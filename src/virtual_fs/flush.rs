@@ -661,7 +661,7 @@ async fn flush_batch(
             unchanged[i] = true;
             continue;
         }
-        info!(
+        debug!(
             "Uploaded file ino={} path={} xet_hash={} size={}",
             item.ino,
             item.full_path,
