@@ -12,7 +12,7 @@ use xet_data::processing::XetFileInfo;
 
 use crate::error::{Error, Result};
 use crate::follow::{FollowEvent, FollowStreamOps};
-use crate::hub_api::{BatchOp, HeadFileInfo, HubOps, SourceKind, TreeEntry};
+use crate::hub_api::{BatchOp, HeadFileInfo, HubOps, SingleFlight, SourceKind, TreeEntry};
 use crate::overlay::OverlayBacking;
 use crate::xet::{DownloadStreamOps, StagingDir, StreamingWriterOps, XetOps};
 
@@ -124,6 +124,11 @@ pub struct MockHub {
     /// When set, committed batch operations update the mock tree and HEAD
     /// responses like the real Hub (sizes come from this mock CAS).
     commit_sink: Mutex<Option<Arc<MockXet>>>,
+    /// Single-flight coalescing mirroring `HubApiClient`, so VFS-level tests
+    /// observe the production request coalescing through the call counters.
+    /// `has_children` rides the list slot via the trait default.
+    inflight_head: SingleFlight<Option<HeadFileInfo>>,
+    inflight_list: SingleFlight<Vec<TreeEntry>>,
 }
 
 impl MockHub {
@@ -150,6 +155,8 @@ impl MockHub {
             follow_connect_failures: Mutex::new(VecDeque::new()),
             follow_connects: Mutex::new(Vec::new()),
             commit_sink: Mutex::new(None),
+            inflight_head: SingleFlight::new(),
+            inflight_list: SingleFlight::new(),
         })
     }
 
@@ -384,15 +391,23 @@ impl HubOps for MockHub {
     }
 
     async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
-        let result = self.tree_response(prefix);
-        self.tree_pause.wait().await;
-        result
+        self.inflight_list
+            .run(prefix, async {
+                let result = self.tree_response(prefix);
+                self.tree_pause.wait().await;
+                result
+            })
+            .await
     }
 
     async fn head_file(&self, path: &str) -> Result<Option<HeadFileInfo>> {
-        let result = self.head_response(path);
-        self.head_pause.wait().await;
-        result
+        self.inflight_head
+            .run(path, async {
+                let result = self.head_response(path);
+                self.head_pause.wait().await;
+                result
+            })
+            .await
     }
 
     async fn batch_operations(&self, ops: &[BatchOp]) -> Result<()> {

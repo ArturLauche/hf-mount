@@ -79,11 +79,21 @@ enum TreeRead {
 impl HubApiClient {
     /// List the immediate children of a mount-relative directory. Filter raw
     /// S3 prefix matches (e.g. `a/b#1` is not under `a/b/`) before returning.
+    /// Concurrent identical listings coalesce into one request; followers
+    /// share the leader's result.
     pub async fn list_tree(&self, prefix: &str) -> Result<Vec<TreeEntry>> {
-        self.read_tree(prefix, TreeRead::All, None).await
+        self.inflight_list
+            .run(prefix, self.read_tree(prefix, TreeRead::All, None))
+            .await
     }
 
     pub(super) async fn has_children(&self, prefix: &str) -> Result<bool> {
+        self.inflight_children
+            .run(prefix, self.has_children_inner(prefix))
+            .await
+    }
+
+    async fn has_children_inner(&self, prefix: &str) -> Result<bool> {
         Ok(!self.read_tree(prefix, TreeRead::FirstChild, None).await?.is_empty())
     }
 
