@@ -149,6 +149,12 @@ pub struct InodeEntry {
     /// hot path for write-heavy workloads (tarball extract, xfstests) that
     /// create thousands of unique names under freshly-mkdir'd directories.
     pub children_from_remote: bool,
+    /// Generation stamp of the last remote listing installed on this directory
+    /// via `finish_remote_listing`. 0 = never stamped (e.g. test-only paths
+    /// that set `children_loaded_at` directly, or a skipped-rename install
+    /// that left the old listing in place). Used by the repo poll to skip
+    /// prefixes already reconciled at the pinned commit.
+    pub listed_generation: u64,
     /// True for directories created by `mkdir` in this session. The Hub has
     /// no object for an empty directory, so a re-list of the parent never
     /// returns it; without this marker the stale-children prune in
@@ -415,6 +421,7 @@ impl InodeTable {
             dirty_generation: 0,
             children_loaded_at: None,
             children_from_remote: false,
+            listed_generation: 0,
             created_locally: false,
             recent_commits: None,
             children: Vec::new(),
@@ -784,6 +791,7 @@ impl InodeTable {
             // sites). Directories start unloaded until the first list.
             children_loaded_at: None,
             children_from_remote: false,
+            listed_generation: 0,
             created_locally: false,
             recent_commits: None,
             children: Vec::new(),
@@ -1104,15 +1112,32 @@ impl InodeTable {
             .collect()
     }
 
+    /// Return the full_path of every loaded directory whose last remote
+    /// listing was installed after `generation`. Used by the repo poll to
+    /// skip prefixes already reconciled at the pinned commit: at an
+    /// unchanged SHA a re-list of an older prefix returns the byte-identical
+    /// response the previous complete round already reconciled.
+    pub fn loaded_dir_prefixes_since(&self, generation: u64) -> Vec<String> {
+        self.inodes
+            .values()
+            .filter(|e| e.kind == InodeKind::Directory && e.children_loaded() && e.listed_generation > generation)
+            .map(|e| e.full_path.to_string())
+            .collect()
+    }
+
     pub(super) fn finish_remote_listing(&mut self, ino: u64, skipped_rename: bool) {
+        self.listing_generation = self.listing_generation.wrapping_add(1);
+        let listed_generation = self.listing_generation;
         let dir = self.get_mut(ino).expect("validated listing directory");
         // Stable listings are read many times and rarely regrow.
         dir.children.shrink_to_fit();
         if !skipped_rename {
             dir.children_loaded_at = Some(Instant::now());
+            // A skipped-rename install leaves the old listing in place; it
+            // must not count as fresh for the repo poll's skip filter.
+            dir.listed_generation = listed_generation;
         }
         dir.children_from_remote = true;
-        self.listing_generation = self.listing_generation.wrapping_add(1);
     }
 
     /// The root is usually loaded. After invalidation, a child listing can

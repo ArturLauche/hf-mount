@@ -516,3 +516,172 @@ async fn legacy_repo_skips_unchanged_trees_and_detects_commits_with_identical_ti
             .all(|r| r.to_ascii_lowercase().contains("authorization: bearer test\r\n"))
     );
 }
+
+/// Insert `n` directories under root and mark each as remote-listed via
+/// `finish_remote_listing`, mirroring a user-driven `load_children_once`.
+fn load_dirs(table: &mut InodeTable, prefix: &str, n: usize) -> Vec<u64> {
+    (0..n)
+        .map(|i| {
+            let path = format!("{prefix}{i}");
+            let ino = table.insert(
+                ROOT_INODE,
+                path.clone(),
+                path.clone(),
+                InodeKind::Directory,
+                0,
+                SystemTime::UNIX_EPOCH,
+                None,
+                0o755,
+                1000,
+                1000,
+            );
+            table.finish_remote_listing(ino, false);
+            ino
+        })
+        .collect()
+}
+
+/// Repo poll rounds at an unchanged commit skip prefixes whose listing was
+/// already reconciled by a previous complete round. Only directories loaded
+/// after the checkpoint generation are re-listed.
+///
+/// Before the skip filter: every generation-changing round re-listed ALL
+/// loaded prefixes (K+U calls in round 3). After: only the U newly loaded
+/// ones. The assertion encodes the after-fix expectation; on the base commit
+/// it fails with the before-fix count (2K+U total).
+#[tokio::test(start_paused = true)]
+async fn repo_poll_skips_prefixes_already_reconciled_at_pinned_commit() {
+    use crate::test_mocks::MockHub;
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    const K: usize = 5;
+    const U: usize = 2;
+
+    let hub = MockHub::new_repo();
+    let mut table = InodeTable::new(false);
+    load_dirs(&mut table, "dir-", K);
+    let inodes = Arc::new(RwLock::new(table));
+    let poll = tokio::spawn(VirtualFs::poll_remote_changes(
+        hub.clone(),
+        inodes.clone(),
+        Default::default(),
+        Default::default(),
+        Some(Duration::from_secs(1)),
+        1,
+        false,
+    ));
+    tokio::task::yield_now().await;
+
+    // Round 1: first probe, no checkpoint yet — full fan-out lists all K.
+    advance(1).await;
+    assert_eq!(hub.list_tree_call_count(), K as u32, "round 1 lists all K prefixes");
+
+    // Idle round: revision and generation unchanged — gate skips entirely.
+    advance(1).await;
+    assert_eq!(hub.list_tree_call_count(), K as u32, "idle round adds no listings");
+
+    // Load U new directories. The generation bump fails the gate but the
+    // commit is unchanged, so only prefixes listed after the checkpoint
+    // need a pinned round.
+    {
+        let mut table = inodes.write().unwrap();
+        load_dirs(&mut table, "new-", U);
+    }
+    advance(1).await;
+    let total = hub.list_tree_call_count();
+    assert_eq!(
+        total,
+        (K + U) as u32,
+        "expected K (round 1) + U (newly loaded) = {} calls; got {total}. \
+         Base code without the filter does a full fan-out: K + (K+U) = {}",
+        K + U,
+        K + K + U
+    );
+
+    // Idle again: the complete round advanced the checkpoint past the new
+    // stamps, so the gate skips once more.
+    advance(1).await;
+    assert_eq!(
+        hub.list_tree_call_count(),
+        (K + U) as u32,
+        "checkpoint covers the new prefixes; idle round adds nothing"
+    );
+
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+}
+
+/// A skipped-rename install leaves the old listing in place and must not
+/// refresh the directory's `listed_generation` stamp. The generation bump
+/// fails the poll gate, but the filter sees the old stamp (not past the
+/// checkpoint) and skips the directory — the stale listing is re-fetched by
+/// the next user lookup, not by the poll.
+#[tokio::test(start_paused = true)]
+async fn repo_poll_skipped_rename_does_not_refresh_listing_stamp() {
+    use crate::test_mocks::MockHub;
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let hub = MockHub::new_repo();
+    let mut table = InodeTable::new(false);
+    let dir = table.insert(
+        ROOT_INODE,
+        "dir".into(),
+        "dir".into(),
+        InodeKind::Directory,
+        0,
+        SystemTime::UNIX_EPOCH,
+        None,
+        0o755,
+        1000,
+        1000,
+    );
+    table.finish_remote_listing(dir, false);
+    let inodes = Arc::new(RwLock::new(table));
+    let poll = tokio::spawn(VirtualFs::poll_remote_changes(
+        hub.clone(),
+        inodes.clone(),
+        Default::default(),
+        Default::default(),
+        Some(Duration::from_secs(1)),
+        1,
+        false,
+    ));
+    tokio::task::yield_now().await;
+
+    // Round 1: full fan-out (no checkpoint yet), lists the one dir.
+    advance(1).await;
+    assert_eq!(hub.list_tree_call_count(), 1);
+
+    // Idle: gate skips.
+    advance(1).await;
+    assert_eq!(hub.list_tree_call_count(), 1);
+
+    // A skipped-rename re-install bumps the global generation but must NOT
+    // refresh the dir's stamp. The gate now fails on generation alone.
+    {
+        let mut table = inodes.write().unwrap();
+        table.finish_remote_listing(dir, true);
+        // Verify the stamp was not refreshed.
+        assert_eq!(table.get(dir).unwrap().listed_generation, 1);
+    }
+    advance(1).await;
+    // The dir's stamp (1) is not past the checkpoint (1), so the filter
+    // skips it: no new list_tree calls. Base code without the filter would
+    // re-list it (full fan-out on generation change), giving a count of 2.
+    assert_eq!(
+        hub.list_tree_call_count(),
+        1,
+        "skipped-rename install must not count as fresh; the poll skips the dir"
+    );
+
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+}
