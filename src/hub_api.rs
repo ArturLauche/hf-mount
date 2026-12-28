@@ -1059,7 +1059,7 @@ impl HubApiClient {
             None
         };
 
-        info!("HTTP download: {} → {:?}", path, dest);
+        debug!("HTTP download: {} → {:?}", path, dest);
         let resp = send_with_retry(
             || {
                 let mut r = self.auth(self.client.get(&url));
@@ -1075,7 +1075,7 @@ impl HubApiClient {
         let resp = match resp {
             Ok(r) => r,
             Err(Error::Hub { status: Some(304), .. }) => {
-                info!("HTTP cache hit (304): {}", path);
+                debug!("HTTP cache hit (304): {}", path);
                 return Ok(());
             }
             Err(err) => return Err(err),
